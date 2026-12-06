@@ -1,0 +1,73 @@
+# Recompiler input for Default.xex, written by xex_symbols
+
+[xex]
+path = "assets/Default.xex"
+title = 0x4E4D07FC
+entry = 0x824BEA50
+xdk = 8276
+out = "generated/game"
+partitions = 64
+library = "Tekken6.dll"  # <exe>.dll, which the executable delay loads
+
+# extra entry points
+[functions]
+
+# functions the host replaces or calls by name, 0 where the image has none
+# 8276 by hand from the 7978 signatures: ClearF, Create*Shader, Resolve, MakeSpace, WaitForGpu by unique body hash,
+# Swap by its 16 callees. Left 0, not linked: Begin*Vertices and *UP (no other caller of the draw flush), D3DQuery
+# (no ZPD event packets: no occlusion queries), and the XAudio wrappers whose vtable slots no wrapper loads.
+# Not in the 7978 set: BeginTiling/EndTiling by length (2417's), callees (SetViewport+ClearF, SetPredication+Resolve)
+# and place beside SetPredication; XAudioGetMasteringVoice by 3215's body hash (the audio middleware needs it).
+[symbols]
+XAudioGetMasteringVoice              = 0x824EEF38
+D3DDevice_EndTiling                  = 0x824DD928
+D3DDevice_BeginTiling                = 0x824DD2C8
+D3D_InterruptHandler                 = 0x824D3AE0
+D3D_MakeSpace                        = 0x824D4CE8
+D3D_WaitForGpu                       = 0x824D9458
+D3DDevice_BeginIndexedVertices       = 0
+D3DDevice_BeginVertices              = 0
+D3DDevice_ClearF                     = 0x824EE2E0
+D3DDevice_CreatePixelShader          = 0x824E44E8
+D3DDevice_CreateVertexShader         = 0x824E4710
+D3DDevice_DrawIndexedVertices        = 0x826B6C18
+D3DDevice_DrawIndexedVerticesUP      = 0
+D3DDevice_DrawVertices               = 0x826B6828
+D3DDevice_DrawVerticesUP             = 0
+D3DDevice_Resolve                    = 0x824EC228
+D3DDevice_SetPredication             = 0x824DD158
+D3DDevice_SetViewport                = 0x824D2FF8
+D3DDevice_Swap                       = 0x824DA2E0
+D3DQuery_GetData                     = 0
+D3DQuery_Issue                       = 0
+XAudioCreateSourceVoice              = 0x824EEFC0
+XAudioCreateSubmixVoice              = 0x824EF020
+XAudioInitialize                     = 0x824EEDE0
+XAudioRegisterEffects                = 0
+XAudioRegisterRenderCallback         = 0
+XAudioShutDown                       = 0x824EEEB8
+XAudioSourceVoice_Discontinuity      = 0x824EEC30
+XAudioSourceVoice_FlushPackets       = 0x824EEAD8
+XAudioSourceVoice_GetPacketPosition  = 0
+XAudioSourceVoice_GetStreamPosition  = 0x824EEC98
+XAudioSourceVoice_SetPacketLoopCount = 0
+XAudioSourceVoice_SetPacketPosition  = 0
+XAudioSourceVoice_SetPitch           = 0x824EED68
+XAudioSourceVoice_SetFormat          = 0x824EEA20  # by hand: (voice, 0x38 byte format, 0, 0), the voice chat/stream player at 82585D28
+XAudioSourceVoice_Start              = 0x824EEB90
+XAudioSourceVoice_StartInner         = 0x824F3118
+XAudioSourceVoice_SubmitPacket       = 0x824EEA78
+XAudioStartDeferredVoices            = 0
+XAudioUnregisterEffects              = 0
+XAudioUnregisterRenderCallback       = 0
+XAudioVoice_AddRef                   = 0x824EE7D8
+XAudioVoice_GetVoiceState            = 0x824EE9C8
+XAudioVoice_Release                  = 0x824EE840
+XAudioVoice_SetEffectParam           = 0x824EE8A8
+XAudioVoice_SetEffectState           = 0
+XAudioVoice_SetVoiceOutput           = 0x824EE918
+XAudioVoice_SetVoiceOutputVolume     = 0x824EE970
+XAudioVoice_SetVolume                = 0x824EECF0
+XAudioVoice_Stop                     = 0x824EEBD8
+
+[data]
