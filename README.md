@@ -11,7 +11,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 
 - Put your game files in the `assets` folder. This can be an ISO, or the extracted data files.
 - Run `Tekken6.exe`. The first start compiles the game's code for your PC, this only happens once.
-- Recomp settings can be adjusted at any time through the **Settings overlay** (`F10`), or in `settings.toml` beside the exe.
+- Recomp settings can be adjusted from the in-game **Options -> Recomp Settings** menu, at any time via `F10`, or in `settings.toml` beside the exe.
 
 ## Features
 
@@ -25,6 +25,7 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 
 ### Graphics
 - **Renderer** - Switch live between Direct3D 12, Direct3D 11 and Vulkan without restarting.
+- **Anti-Aliasing** - Choose between Off (raw sharp), FXAA (Low), FXAA (High), CAS Sharpen (AMD FidelityFX Contrast Adaptive Sharpening), or FXAA + CAS.
 - **Async Shaders** - Compiles shaders in the background to prevent frame-time hitches.
 - **Multisample Antialiasing (MSAA)** - Enables 2x, 4x or 8x MSAA on multisampled render targets.
 - **Anisotropic Filtering** - Forces 2x, 4x, 8x or 16x anisotropic filtering on all textures.

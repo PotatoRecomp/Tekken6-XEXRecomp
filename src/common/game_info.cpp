@@ -31,7 +31,6 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
             }
             break;
         case WM_SYSCOMMAND:
-            // suppress the Windows menu bar activation on F10 / Alt
             if ((wp & 0xFFF0) == SC_KEYMENU) {
                 *result = 0;
                 return true;
@@ -50,28 +49,29 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
 
 }  // namespace
 
-// what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
-    .title = L"Tekken 6",               // window and splash
-    .short_title = L"Tekken 6",         // message boxes
-    .name = L"Tekken6",                 // window classes, crash dumps, handover event
-    .log = "tekken6",                   // log file prefix
-    .settings = "settings.toml",        // settings file beside the exe
-    .splash = L"splash",                // optional splash.png or splash.bmp beside the exe
+    .title = L"Tekken 6",
+    .short_title = L"Tekken 6",
+    .name = L"Tekken6",
+    .log = "tekken6",
+    .settings = "settings.toml",
+    .splash = L"splash",
     .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xex with its folders beside it.",
-    .images = {{"default.xex", "Tekken6"}},  // each recompiled xex and its exe, for title launches
+    .images = {{"default.xex", "Tekken6"}},
     .options = {
         {"fps_counter", t6::menu::FpsCounterFlag(), nullptr},
     },
-    .load = nullptr,                    // reads more from the settings file's toml::table
-    .save = nullptr,                    // writes more into it
-    .init = nullptr,                    // after the settings load, before the window and boot
-    .loaded = nullptr,                  // image in memory, before its entry point runs
-    .window = nullptr,                  // the game window is up
-    .message = Message,                 // window messages: F10 settings overlay, Esc close, suppress SC_KEYMENU
-    .ui = t6::menu::DrawUi,             // ImGui drawing each frame
+    .load = nullptr,
+    .save = nullptr,
+    .init = nullptr,
+    .loaded = t6::PatchRecompMenu,
+    .window = nullptr,
+    .message = Message,
+    .ui = t6::menu::DrawUi,
     .pad = [](int port, input::Pad& pad) {
-        if (t6::menu::Open()) {
+        input::Pad combined = pad;
+        if (port == input::KeyboardPort()) t6::keys::Merge(combined);
+        if (t6::menu::SuppressPad(combined)) {
             pad.buttons = 0;
             pad.left_trigger = 0;
             pad.right_trigger = 0;
@@ -81,10 +81,10 @@ const app::GameInfo app::kGame = {
             pad.ry = 0;
             return;
         }
-        if (port == input::KeyboardPort()) t6::keys::Merge(pad);
+        pad = combined;
     },
-    .rumble = nullptr,                  // changes a rumble before it is set
-    .compiler_colours = {               // first start compiler window, matching the F10 menu
+    .rumble = nullptr,
+    .compiler_colours = {
         .background = 0xFF0C090A,
         .text = 0xFFEDE8E3,
         .dim = 0xFFA69E99,

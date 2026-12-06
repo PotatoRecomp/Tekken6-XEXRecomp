@@ -1,4 +1,3 @@
-// F10 settings overlay and optional FPS counter
 #include "common/menu.h"
 
 #include <algorithm>
@@ -21,6 +20,7 @@
 
 #include "app/app.h"
 #include "audio/xaudio2.h"
+#include "core/input.h"
 #include "gpu/backend.h"
 
 namespace t6::menu {
@@ -28,13 +28,13 @@ namespace t6::menu {
 namespace {
 
 std::atomic<bool> g_open{false};
+std::atomic<uint64_t> g_close_ms{0};
+std::atomic<bool> g_wait_release{false};
 bool g_fps_counter = false;
 
-// display mode and resolution wait for Apply, so stepping through modes does not flicker the monitor
 bool g_display_held = false;
 app::Settings g_display{};
 
-// Tekken 6 palette: obsidian charcoal, crimson highlight, warm gold headings
 constexpr ImVec4 kPanelBg{0.045f, 0.035f, 0.040f, 0.94f};
 constexpr ImVec4 kBorder{0.78f, 0.16f, 0.18f, 0.90f};
 constexpr ImVec4 kText{0.93f, 0.91f, 0.89f, 1.0f};
@@ -71,6 +71,8 @@ constexpr const char* kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOW
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, app::kFpsCapRefresh, 0};
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 constexpr const char* kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
+constexpr uint32_t kAaValues[] = {0, 1, 2, 3, 4};
+constexpr const char* kAaNames[] = {"OFF", "FXAA (LOW)", "FXAA (HIGH)", "CAS SHARPEN", "FXAA + CAS"};
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 constexpr const char* kAnisoNames[] = {"GAME DEFAULT", "2x", "4x", "8x", "16x"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround,
@@ -111,46 +113,6 @@ int StepTable(const uint32_t (&values)[N], uint32_t& value, int step) {
 int StepRange(int value, int lo, int hi, int inc, int step) {
     int count = (hi - lo) / inc + 1;
     return lo + inc * StepIndex((std::clamp(value, lo, hi) - lo) / inc, step, count);
-}
-
-std::vector<app::Mode> DisplayModes() {
-    std::vector<app::Mode> modes;
-    const wchar_t* device = nullptr;
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    HWND hwnd = static_cast<HWND>(app::Window());
-    if (hwnd && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
-        device = mi.szDevice;
-    }
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    for (DWORD i = 0; EnumDisplaySettingsW(device, i, &dm); i++) {
-        if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640) continue;
-        app::Mode m{dm.dmPelsWidth, dm.dmPelsHeight};
-        auto same = [&](const app::Mode& o) { return o.width == m.width && o.height == m.height; };
-        if (std::none_of(modes.begin(), modes.end(), same)) modes.push_back(m);
-    }
-    std::sort(modes.begin(), modes.end(), [](const app::Mode& a, const app::Mode& b) {
-        return a.width != b.width ? a.width < b.width : a.height < b.height;
-    });
-    return modes;
-}
-
-std::vector<app::Renderer> SupportedRenderers() {
-    static const std::vector<app::Renderer> list = [] {
-        std::vector<app::Renderer> out;
-        for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
-            if (gpu::Supported(r)) out.push_back(r);
-        }
-        if (out.empty()) out.push_back(app::Get().renderer);
-        return out;
-    }();
-    return list;
-}
-
-const char* RendererLabel(app::Renderer r) {
-    if (r == app::Renderer::D3D11) return "DIRECT3D 11";
-    return r == app::Renderer::Vulkan ? "VULKAN" : "DIRECT3D 12";
 }
 
 void Section(const char* title) {
@@ -245,33 +207,6 @@ void ApplyDisplayPending() {
     app::Save();
 }
 
-void RestoreDefaults() {
-    app::Settings def{};
-    app::Settings& s = app::Get();
-    bool display_changed =
-        s.display_mode != def.display_mode || s.width != def.width || s.height != def.height || g_display_held;
-    s.display_mode = def.display_mode;
-    s.width = def.width;
-    s.height = def.height;
-    s.render_percent = def.render_percent;
-    s.vsync = def.vsync;
-    s.fps_cap = def.fps_cap;
-    s.renderer = def.renderer;
-    s.async_shaders = def.async_shaders;
-    s.msaa = def.msaa;
-    s.aniso = def.aniso;
-    s.audio_output = def.audio_output;
-    s.pause_on_focus_loss = def.pause_on_focus_loss;
-    s.custom_textures = def.custom_textures;
-    s.dump_textures = def.dump_textures;
-    s.texture_dump_format = def.texture_dump_format;
-    g_fps_counter = false;
-    g_display_held = false;
-    audio::SetOutputMode(s.audio_output);
-    if (display_changed) app::ApplyDisplay();
-    app::Save();
-}
-
 std::string FormatResolution(const app::Settings& s) {
     char buf[48];
     if (!s.width || !s.height) {
@@ -293,7 +228,6 @@ void DrawRows() {
     app::Settings& s = app::Get();
     app::Settings& disp = g_display_held ? g_display : s;
 
-    // DISPLAY
     Section("DISPLAY");
     {
         int mode = std::clamp(int(disp.display_mode), 0, 2);
@@ -308,7 +242,7 @@ void DrawRows() {
         if (int step = OptionRow("RESOLUTION", res_text.c_str(), borderless)) {
             HoldDisplay();
             std::vector<app::Mode> modes = DisplayModes();
-            int cur = 0;  // 0 = Desktop (0x0), 1..N = modes[i - 1]
+            int cur = 0;
             if (g_display.width && g_display.height) {
                 for (size_t i = 0; i < modes.size(); i++) {
                     if (modes[i].width == g_display.width && modes[i].height == g_display.height) {
@@ -357,7 +291,6 @@ void DrawRows() {
         SaveNow();
     }
 
-    // GRAPHICS
     Section("GRAPHICS");
     {
         std::vector<app::Renderer> renderers = SupportedRenderers();
@@ -380,6 +313,13 @@ void DrawRows() {
         SaveNow();
     }
     {
+        int i = StepTable(kAaValues, s.anti_aliasing, 0);
+        if (int step = OptionRow("ANTI-ALIASING", kAaNames[i])) {
+            StepTable(kAaValues, s.anti_aliasing, step);
+            SaveNow();
+        }
+    }
+    {
         int i = StepTable(kMsaaValues, s.msaa, 0);
         if (int step = OptionRow("MSAA", kMsaaNames[i])) {
             StepTable(kMsaaValues, s.msaa, step);
@@ -394,7 +334,6 @@ void DrawRows() {
         }
     }
 
-    // GENERAL
     Section("GENERAL");
     {
         int i = StepTable(kAudioOutputs, s.audio_output, 0);
@@ -409,7 +348,6 @@ void DrawRows() {
         SaveNow();
     }
 
-    // TEXTURES
     Section("TEXTURES");
     if (OptionRow("TEXTURE REPLACEMENT", OnOff(s.custom_textures))) {
         s.custom_textures = !s.custom_textures;
@@ -428,26 +366,6 @@ void DrawRows() {
     }
 }
 
-void DrawFpsOverlay(double fps) {
-    float em = ImGui::GetFontSize();
-    ImGui::SetNextWindowPos(ImVec2(em * 0.75f, em * 0.6f), ImGuiCond_Always);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.04f, 0.04f, 0.04f, 0.70f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.78f, 0.16f, 0.18f, 0.70f));
-    ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.55f, em * 0.3f));
-    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                                        ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
-    if (ImGui::Begin("##fps", nullptr, kFlags)) {
-        ImGui::Text("%.0f FPS", fps);
-    }
-    ImGui::End();
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(3);
-}
-
 void DrawPanel() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     float em = ImGui::GetFontSize();
@@ -463,7 +381,7 @@ void DrawPanel() {
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
     if (ImGui::Begin("##settings", nullptr, kFlags)) {
-        const char* title = "TEKKEN 6  -  SETTINGS";
+        const char* title = "RECOMP SETTINGS";
         float title_pad = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(title).x) * 0.5f;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(title_pad, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
@@ -478,7 +396,7 @@ void DrawPanel() {
         ImGui::Separator();
         ImGui::PushStyleColor(ImGuiCol_Text, kDim);
         const char* hint = g_display_held ? "Display changes apply when you press Apply"
-                                          : "F10 or Esc closes  |  Left/Right changes values";
+                                          : "B / Esc / F10 closes  |  Left/Right changes values";
         ImGui::TextUnformatted(hint);
         ImGui::PopStyleColor();
 
@@ -500,15 +418,101 @@ void DrawPanel() {
 
 }  // namespace
 
+std::vector<app::Mode> DisplayModes() {
+    std::vector<app::Mode> modes;
+    const wchar_t* device = nullptr;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    HWND hwnd = static_cast<HWND>(app::Window());
+    if (hwnd && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+        device = mi.szDevice;
+    }
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsW(device, i, &dm); i++) {
+        if (dm.dmBitsPerPel < 32 || dm.dmPelsWidth < 640) continue;
+        app::Mode m{dm.dmPelsWidth, dm.dmPelsHeight};
+        auto same = [&](const app::Mode& o) { return o.width == m.width && o.height == m.height; };
+        if (std::none_of(modes.begin(), modes.end(), same)) modes.push_back(m);
+    }
+    std::sort(modes.begin(), modes.end(), [](const app::Mode& a, const app::Mode& b) {
+        return a.width != b.width ? a.width < b.width : a.height < b.height;
+    });
+    return modes;
+}
+
+std::vector<app::Renderer> SupportedRenderers() {
+    static const std::vector<app::Renderer> list = [] {
+        std::vector<app::Renderer> out;
+        for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
+            if (gpu::Supported(r)) out.push_back(r);
+        }
+        if (out.empty()) out.push_back(app::Get().renderer);
+        return out;
+    }();
+    return list;
+}
+
+const char* RendererLabel(app::Renderer r) {
+    if (r == app::Renderer::D3D11) return "DIRECT3D 11";
+    return r == app::Renderer::Vulkan ? "VULKAN" : "DIRECT3D 12";
+}
+
+void RestoreDefaults() {
+    app::Settings def{};
+    app::Settings& s = app::Get();
+    bool display_changed =
+        s.display_mode != def.display_mode || s.width != def.width || s.height != def.height || g_display_held;
+    s.display_mode = def.display_mode;
+    s.width = def.width;
+    s.height = def.height;
+    s.render_percent = def.render_percent;
+    s.vsync = def.vsync;
+    s.fps_cap = def.fps_cap;
+    s.renderer = def.renderer;
+    s.async_shaders = def.async_shaders;
+    s.anti_aliasing = def.anti_aliasing;
+    s.msaa = def.msaa;
+    s.aniso = def.aniso;
+    s.audio_output = def.audio_output;
+    s.pause_on_focus_loss = def.pause_on_focus_loss;
+    s.custom_textures = def.custom_textures;
+    s.dump_textures = def.dump_textures;
+    s.texture_dump_format = def.texture_dump_format;
+    g_fps_counter = false;
+    g_display_held = false;
+    audio::SetOutputMode(s.audio_output);
+    if (display_changed) app::ApplyDisplay();
+    app::Save();
+}
+
 bool Open() { return g_open.load(std::memory_order_relaxed); }
 
-void Toggle() {
-    g_open.store(!Open(), std::memory_order_relaxed);
+void SetOpen(bool open) {
+    bool prev = g_open.exchange(open, std::memory_order_relaxed);
+    if (prev && !open) {
+        g_close_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        g_wait_release.store(true, std::memory_order_relaxed);
+    }
+}
+
+void Toggle() { SetOpen(!Open()); }
+
+bool SuppressPad(const input::Pad& pad) {
+    if (Open()) return true;
+    if (!g_wait_release.load(std::memory_order_relaxed)) return false;
+    constexpr uint16_t kCloseMask = input::kA | input::kB | input::kStart | input::kBack;
+    uint64_t elapsed = GetTickCount64() - g_close_ms.load(std::memory_order_relaxed);
+    if (elapsed < 180 || (pad.buttons & kCloseMask) != 0) return true;
+    g_wait_release.store(false, std::memory_order_relaxed);
+    return false;
 }
 
 bool* FpsCounterFlag() { return &g_fps_counter; }
 
 void DrawUi(double fps) {
+    t6::SetCurrentFps(fps);
+    t6::SyncNativeMenu();
     static bool was_open = false;
     ImGuiIO& io = ImGui::GetIO();
     bool open = Open();
@@ -518,7 +522,6 @@ void DrawUi(double fps) {
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.KeyRepeatRate = 0.1f;
     io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
-    if (g_fps_counter) DrawFpsOverlay(fps);
     if (open) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
             Toggle();
