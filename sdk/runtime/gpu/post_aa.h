@@ -6,8 +6,8 @@
 //   float4 SampleRaw(float2 uv);  // handles component swizzle when needed
 // Modes (opts.x):
 //   0 = OFF (sharp raw blit)
-//   1 = FXAA (Low)  - lightweight 5-tap FXAA 3.11 Console
-//   2 = FXAA (High) - full directional edge-search FXAA 3.11 Quality
+//   1 = FXAA 2x     - lightweight 5-tap FXAA 3.11 Console
+//   2 = FXAA 4x     - full directional edge-search FXAA 3.11 Quality
 //   3 = CAS Sharpen - AMD FidelityFX Contrast Adaptive Sharpening
 //   4 = FXAA + CAS  - FXAA 3.11 Quality + Contrast Adaptive Sharpening
 

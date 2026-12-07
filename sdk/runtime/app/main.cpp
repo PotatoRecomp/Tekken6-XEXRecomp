@@ -23,6 +23,8 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/manifest.h"
+#include "gpu/prof.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 
@@ -255,6 +257,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (app::Instance() > 1) log += "-" + std::to_string(app::Instance());
     logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
     app::Load();
+    if (std::wcsstr(GetCommandLineW(), L"--prebuild-shaders") != nullptr) {
+        app::Renderer r = gpu::Renderer(app::Get().renderer);
+        gpu::ShaderTarget target = r == app::Renderer::D3D11
+                                       ? gpu::ShaderTarget::Dxbc
+                                       : (r == app::Renderer::Vulkan ? gpu::ShaderTarget::Spirv : gpu::ShaderTarget::Dxil);
+        int rc = gpu::manifest::PrebuildSync(target);
+        logx::Flush();
+        return rc;
+    }
     if (app::kGame.init) app::kGame.init();
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XEX);
     else app::LogSystem();
@@ -308,6 +319,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
     if (app::g_mode_changed) ChangeDisplaySettingsW(nullptr, 0);
+    gpu::prof::LogRunSummary();
     logx::Flush();
     kernel::Shutdown(0);
 }

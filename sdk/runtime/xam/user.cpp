@@ -80,20 +80,19 @@ XAM_EXPORT(0x2EE, XamUserCreateAchievementEnumerator) {
 // (user, title, small picture id, large picture id, count, overlapped): XUserAwardGamerPicture, no pictures to award
 XAM_EXPORT(0x2F0, XamWriteGamerTile) { return Complete(a[5], kErrorSuccess); }
 
-// (key, title id out, big tile out, small tile out): the offline profile has no picture, so ids that name none
 XAM_EXPORT(0x30A, XamParseGamerTileKey) {
-    W32(a[1], 0xC0DE0001);
-    W32(a[2], 0xC0DE0002);
-    W32(a[3], 0xC0DE0003);
-    return kErrorSuccess;
+    constexpr uint32_t kInvalidParameter = 87;
+    if (a[1]) W32(a[1], 0);
+    if (a[2]) W32(a[2], 0);
+    if (a[3]) W32(a[3], 0);
+    return kInvalidParameter;
 }
 
-// (kind, title id, tile id (64 bit, one register), user, buffer, pitch, height, overlapped): a blank white tile
 XAM_EXPORT(0x2F5, XamReadTileToTexture) {
+    constexpr uint32_t kFileNotFound = 2;
     constexpr uint32_t kInvalidParameter = 87;
-    if (!a.Wide(2)) return Complete(a[7], kInvalidParameter);
-    if (a[4]) std::memset(HostPtr(a[4]), 0xFF, size_t(a[5]) * a[6]);
-    return Complete(a[7], kErrorSuccess);
+    if (!a.Wide(2) || !a[4]) return Complete(a[7], kInvalidParameter);
+    return Complete(a[7], kFileNotFound);
 }
 
 namespace {

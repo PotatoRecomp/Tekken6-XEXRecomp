@@ -5,6 +5,8 @@
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
+#include "gpu/manifest.h"
+#include "gpu/prof.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
@@ -226,6 +228,7 @@ struct Variant {
     std::vector<uint8_t> dxbc;
     std::atomic<bool> building{false};  // compiling on a build thread; dxbc is read once it is done
     Wanted wanted{0};                   // when a draw last asked for it while still building
+    bool manifest_recorded = false;
 };
 
 // the variants this renderer built for a shader
@@ -330,8 +333,12 @@ float4 resolve(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
     float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
+    if (opts.y != 0) {
+        c = img.Load(at, 0);
+    } else {
+        for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+        c /= opts.x;
+    }
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
@@ -441,7 +448,7 @@ private:
     void ClearSpan(const Target& cleared, uint32_t flags, const float color[4], float z, uint8_t stencil);
     void ApplySpanClear(Target& t);
     uint32_t Samples(uint32_t want);
-    uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
+    uint32_t HostSamples(uint32_t) const { return msaa_; }
 
     // shaders and states
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
@@ -677,6 +684,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     ctx_->VSSetShaderResources(kDxbcVertexSlot, 1, vertices_view_.GetAddressOf());
     Unbind();
     LOGR("D3D11: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
+    manifest::StartPrebuild(ShaderTarget::Dxbc);
     started_ = true;
     return true;
 }
@@ -1070,6 +1078,8 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
+    v->manifest_recorded = true;
+    manifest::Record(s->stage, s->code, s->hash, opt);
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
     g_perf.shaders++;
@@ -1159,7 +1169,8 @@ ID3D11DepthStencilState* D3D11Backend::DepthState(const StateKey& k) {
 // PA_SU_SC_MODE_CNTL: cull front 0, back 1, clockwise front 2, polygon mode 3, front type 5, offsets 11 and 12,
 // multisample 15
 ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
-    uint64_t key = Hash64(k.poly_offset, sizeof(k.poly_offset), k.su_mode);
+    uint64_t seed = uint64_t(k.su_mode) | (msaa_ > 1 ? 0x10000ull : 0);
+    uint64_t key = Hash64(k.poly_offset, sizeof(k.poly_offset), seed);
     auto& state = raster_states_[key];
     if (state) return state.Get();
     uint32_t m = k.su_mode;
@@ -1174,7 +1185,7 @@ ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
     }
     d.DepthClipEnable = TRUE;
     d.ScissorEnable = TRUE;
-    d.MultisampleEnable = Bits(m, 15, 1);
+    d.MultisampleEnable = Bits(m, 15, 1) || msaa_ > 1;
     dev_->CreateRasterizerState(&d, &state);
     return state.Get();
 }
@@ -2290,6 +2301,7 @@ void D3D11Backend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
+    if (prof::Enabled()) prof::OnPresent();
     ApplySettings();
 }
 

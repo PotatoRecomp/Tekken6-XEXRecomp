@@ -5,6 +5,7 @@
 #include <set>
 #include <thread>
 
+#include "gpu/prof.h"
 #include "kernel/exports.h"
 
 namespace kernel {
@@ -242,15 +243,21 @@ KERNEL_EXPORT(0x5A, KeDelayExecutionThread) {
         std::this_thread::yield();
         return kSuccess;
     }
+    int64_t t0 = gpu::prof::Enabled() ? gpu::prof::NowNs() : 0;
     int64_t deadline = ToDeadline(interval);
     auto now = [] { return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count(); };
     // short slices, so an alertable delay runs its APCs
     constexpr int64_t kSlice = 2000000;
+    uint32_t status = kSuccess;
     for (int64_t left = deadline - now(); left > 0; left = deadline - now()) {
         std::this_thread::sleep_for(nanoseconds(std::min(left, kSlice)));
-        if (alertable && RunApcs(*t)) return kUserApc;
+        if (alertable && RunApcs(*t)) {
+            status = kUserApc;
+            break;
+        }
     }
-    return kSuccess;
+    if (t0 && t) gpu::prof::OnGuestWaitNs(t->id, gpu::prof::NowNs() - t0, true);
+    return status;
 }
 
 KERNEL_EXPORT(0x101, NtYieldExecution) {

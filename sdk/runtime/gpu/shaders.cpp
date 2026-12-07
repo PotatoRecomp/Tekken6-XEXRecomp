@@ -178,6 +178,7 @@ uint32_t VectorOperands(uint32_t op) {
         case kTrunc:
         case kFloor:
         case kMax4:
+        case kCube:
             return 1;
         case kMulAdd:
         case kCndE:
@@ -191,7 +192,17 @@ uint32_t VectorOperands(uint32_t op) {
 }
 
 bool ScalarReadsSource(uint32_t op) { return op != kRetainPrev && op != kPredSetClr; }
+bool ScalarReadsSb(uint32_t op) {
+    return op == kAddS || op == kMulS || op == kMulPrev2 || op == kMaxS || op == kMinS || op == kMaxAS ||
+           op == kMaxAFloorS || op == kSubS || (op >= kMulConst0 && op <= kSubConst1);
+}
 bool ScalarConstOp(uint32_t op) { return op >= kMulConst0 && op <= kSubConst1; }
+bool ScalarReadsPs(uint32_t op) {
+    return op == kAddPrev || op == kMulPrev || op == kMulPrev2 || op == kSubPrev || op == kRetainPrev;
+}
+bool ComponentWiseVecOp(uint32_t op) {
+    return op <= kCndGt;
+}
 
 // an ALU instruction: a vector and a scalar op issued together
 struct Alu {
@@ -277,9 +288,9 @@ const ShaderHooks& Hooks() {
     return g_shader_hooks ? *g_shader_hooks : plain;
 }
 
-const char* kPrelude = R"(cbuffer Consts : register(b0) { float4 c[256]; };
-cbuffer Flow : register(b1) { uint4 g_bools[2]; uint4 g_loops[8]; };
-cbuffer Draw : register(b2) {
+const char* kCbufferConsts = "cbuffer Consts : register(b0) { float4 c[256]; };\n";
+const char* kCbufferFlow = "cbuffer Flow : register(b1) { uint4 g_bools[2]; uint4 g_loops[8]; };\n";
+const char* kCbufferDrawHead = R"(cbuffer Draw : register(b2) {
     float4 g_ndc_scale;
     float4 g_ndc_offset;
     uint g_alpha_func;
@@ -287,62 +298,19 @@ cbuffer Draw : register(b2) {
     float g_vpos_scale;
     uint g_vtx_fmt;
 )";
-const char* kPreludeEnd = R"(    float4 g_clip[6];
+const char* kCbufferDrawTail = R"(    float4 g_clip[6];
     int g_base_vertex;
     float g_input_shift;
     uint4 g_vs_samplers[8];
     uint4 g_ps_samplers[8];
 };
-
-static float4 r[64];
-static float ps;
-static bool p;
-static int a0;
-static int aL;
-static float lod;
-static float4 grad_h;
-static float4 grad_v;
-static const float kFltMax = 3.402823466e38;
-
-bool BoolConst(uint i) { return ((g_bools[i >> 7][(i >> 5) & 3] >> (i & 31)) & 1) != 0; }
-uint LoopConst(uint i) { return g_loops[i >> 2][i & 3]; }
-
-// the console's multiply: zero or a denormal times anything is zero
-float xmul(float a, float b) { return (a == 0 || b == 0) ? 0 : a * b; }
-float4 xmul(float4 a, float4 b) { return select(or(a == 0, b == 0), (float4)0, a * b); }
-float xdot4(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y + m.z + m.w; }
-float xdot3(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y + m.z; }
-float xdot2(float4 a, float4 b) { float4 m = xmul(a, b); return m.x + m.y; }
-int AddressReg(float v) { return clamp(int(floor(v + 0.5)), -256, 255); }
-
-// s1 is the vector as zzxy: tc, sc, twice the major axis, face
-float4 Cube(float4 s1) {
-    float3 v = float3(s1.z, s1.w, s1.x);
-    float3 m = abs(v);
-    if (m.z >= m.x && m.z >= m.y) return float4(-v.y, v.z < 0 ? -v.x : v.x, 2 * v.z, v.z < 0 ? 5 : 4);
-    if (m.y >= m.x) return float4(v.y < 0 ? -v.z : v.z, v.x, 2 * v.y, v.y < 0 ? 3 : 2);
-    return float4(-v.y, v.x < 0 ? v.z : -v.z, 2 * v.x, v.x < 0 ? 1 : 0);
-}
-
-// a cube fetch's sc and tc, 1 to 2 across the face, and its face back to a direction
-float3 CubeDir(float3 c) {
-    float s = c.x * 2 - 3;
-    float t = c.y * 2 - 3;
-    switch (uint(c.z)) {
-        case 0: return float3(1, -t, -s);
-        case 1: return float3(-1, -t, s);
-        case 2: return float3(s, 1, t);
-        case 3: return float3(s, -1, -t);
-        case 4: return float3(s, -t, 1);
-        default: return float3(-s, -t, -1);
-    }
-}
 )";
 
 // FXC lacks HLSL 2021's select and or; its ?: and || run per component
-const char* kDxbcPrelude = R"(#define select(c, a, b) ((c) ? (a) : (b))
+const char* kDxbcDefines = R"(#define select(c, a, b) ((c) ? (a) : (b))
 #define or(a, b) ((a) || (b))
-cbuffer Swizzles : register(b4) { uint4 g_swizzles[8]; };
+)";
+const char* kDxbcSwizzles = R"(cbuffer Swizzles : register(b4) { uint4 g_swizzles[8]; };
 float4 Swizzled(float4 v, uint t) {
     uint m = g_swizzles[t >> 2][t & 3];
     float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
@@ -350,32 +318,14 @@ float4 Swizzled(float4 v, uint t) {
 }
 )";
 
-const char* kVertexPrelude = R"(cbuffer Fetch : register(b3) { uint4 g_vfetch[32]; };
+const char* kVertexFetchHelpers = R"(cbuffer Fetch : register(b3) { uint4 g_vfetch[32]; };
 ByteAddressBuffer g_vertices : register(t0, space1);
 
-static float4 o_pos;
-static float4 o[16];
-
-uint Swap(uint v, uint endian) {
-    uint s1 = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
-    uint s2 = (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
-    uint s3 = (v << 16) | (v >> 16);
-    return endian == 2 ? s2 : (endian == 1 ? s1 : (endian == 3 ? s3 : v));
-}
-
-// bits of v from at, flags bit 0 signed, bit 1 integer (else normalized)
-float Comp(uint v, uint at, uint bits, uint flags) {
-    uint u = (v >> at) & ((1u << bits) - 1);
-    int s = int(u << (32 - bits)) >> (32 - bits);
-    float sf = (flags & 2) ? float(s) : max(float(s) / float((1u << (bits - 1)) - 1), -1.0);
-    float uf = (flags & 2) ? float(u) : float(u) / float((1u << bits) - 1);
-    return (flags & 1) ? sf : uf;
-}
-
-float Comp32(uint v, uint flags) {
-    float sf = (flags & 2) ? float(int(v)) : max(float(int(v)) / 2147483647.0, -1.0);
-    float uf = (flags & 2) ? float(v) : float(v) / 4294967295.0;
-    return (flags & 1) ? sf : uf;
+uint4 Swap4(uint4 v, uint endian) {
+    uint4 b1 = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    uint4 b2 = (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+    uint4 b3 = (v << 16) | (v >> 16);
+    return endian == 2 ? b2 : (endian == 1 ? b1 : (endian == 3 ? b3 : v));
 }
 
 float Pick(float4 v, uint s) {
@@ -387,44 +337,63 @@ float4 VertexFetch(uint k, float index) {
     uint at = d.x + uint(max(int(round(index)), 0)) * d.y;
     uint fmt = d.z & 63;
     uint fl = (d.z >> 6) & 3;
-    uint endian = (d.z >> 8) & 3;
-    uint4 w = uint4(Swap(g_vertices.Load(at), endian), Swap(g_vertices.Load(at + 4), endian),
-                    Swap(g_vertices.Load(at + 8), endian), Swap(g_vertices.Load(at + 12), endian));
+    uint4 w = Swap4(uint4(g_vertices.Load(at), g_vertices.Load(at + 4),
+                          g_vertices.Load(at + 8), g_vertices.Load(at + 12)), (d.z >> 8) & 3);
     float4 v = float4(0, 0, 0, 1);
-    bool fixed_point = true;
+    uint4 u = 0;
+    uint4 sh = 0;
+    float4 sdiv = 1.0;
+    float4 udiv = 1.0;
+    uint comps = 0;
     switch (fmt) {
         case 6:
-            v = float4(Comp(w.x, 0, 8, fl), Comp(w.x, 8, 8, fl), Comp(w.x, 16, 8, fl), Comp(w.x, 24, 8, fl));
+            u = uint4(w.x, w.x >> 8, w.x >> 16, w.x >> 24) & 255u;
+            sh = 24u; sdiv = 127.0; udiv = 255.0; comps = 4;
             break;
         case 7:
-            v = float4(Comp(w.x, 0, 10, fl), Comp(w.x, 10, 10, fl), Comp(w.x, 20, 10, fl), Comp(w.x, 30, 2, fl));
+            u = uint4(w.x & 1023u, (w.x >> 10) & 1023u, (w.x >> 20) & 1023u, w.x >> 30);
+            sh = uint4(22u, 22u, 22u, 30u); sdiv = float4(511.0, 511.0, 511.0, 1.0); udiv = float4(1023.0, 1023.0, 1023.0, 3.0); comps = 4;
             break;
-        case 16: v.xyz = float3(Comp(w.x, 0, 11, fl), Comp(w.x, 11, 11, fl), Comp(w.x, 22, 10, fl)); break;
-        case 17: v.xyz = float3(Comp(w.x, 0, 10, fl), Comp(w.x, 10, 11, fl), Comp(w.x, 21, 11, fl)); break;
-        case 25: v.xy = float2(Comp(w.x, 0, 16, fl), Comp(w.x, 16, 16, fl)); break;
+        case 16:
+            u = uint4(w.x & 2047u, (w.x >> 11) & 2047u, w.x >> 22, 0u);
+            sh = uint4(21u, 21u, 22u, 0u); sdiv = float4(1023.0, 1023.0, 511.0, 1.0); udiv = float4(2047.0, 2047.0, 1023.0, 1.0); comps = 3;
+            break;
+        case 17:
+            u = uint4(w.x & 1023u, (w.x >> 10) & 2047u, w.x >> 21, 0u);
+            sh = uint4(22u, 21u, 21u, 0u); sdiv = float4(511.0, 1023.0, 1023.0, 1.0); udiv = float4(1023.0, 2047.0, 2047.0, 1.0); comps = 3;
+            break;
+        case 25:
+            u = uint4(w.x & 65535u, w.x >> 16, 0u, 0u);
+            sh = 16u; sdiv = 32767.0; udiv = 65535.0; comps = 2;
+            break;
         case 26:
-            v = float4(Comp(w.x, 0, 16, fl), Comp(w.x, 16, 16, fl), Comp(w.y, 0, 16, fl), Comp(w.y, 16, 16, fl));
+            u = uint4(w.x & 65535u, w.x >> 16, w.y & 65535u, w.y >> 16);
+            sh = 16u; sdiv = 32767.0; udiv = 65535.0; comps = 4;
             break;
-        case 31: v.xy = f16tof32(uint2(w.x & 0xFFFFu, w.x >> 16)); fixed_point = false; break;
-        case 32: v = f16tof32(uint4(w.x & 0xFFFFu, w.x >> 16, w.y & 0xFFFFu, w.y >> 16)); fixed_point = false; break;
-        case 33: v.x = Comp32(w.x, fl); break;
-        case 34: v.xy = float2(Comp32(w.x, fl), Comp32(w.y, fl)); break;
-        case 35: v = float4(Comp32(w.x, fl), Comp32(w.y, fl), Comp32(w.z, fl), Comp32(w.w, fl)); break;
-        case 36: v.x = asfloat(w.x); fixed_point = false; break;
-        case 37: v.xy = asfloat(w.xy); fixed_point = false; break;
-        case 38: v = asfloat(w); fixed_point = false; break;
-        case 57: v.xyz = asfloat(w.xyz); fixed_point = false; break;
+        case 31: v.xy = f16tof32(uint2(w.x & 0xFFFFu, w.x >> 16)); break;
+        case 32: v = f16tof32(uint4(w.x & 0xFFFFu, w.x >> 16, w.y & 0xFFFFu, w.y >> 16)); break;
+        case 33: u.x = w.x; sdiv = 2147483647.0; udiv = 4294967295.0; comps = 1; break;
+        case 34: u.xy = w.xy; sdiv = 2147483647.0; udiv = 4294967295.0; comps = 2; break;
+        case 35: u = w; sdiv = 2147483647.0; udiv = 4294967295.0; comps = 4; break;
+        case 36: v.x = asfloat(w.x); break;
+        case 37: v.xy = asfloat(w.xy); break;
+        case 38: v = asfloat(w); break;
+        case 57: v.xyz = asfloat(w.xyz); break;
     }
-    int exp_adjust = int(d.z << 16) >> 26;
-    if (fixed_point && exp_adjust != 0) v *= exp2(float(exp_adjust));
+    if (comps != 0) {
+        int4 s = int4(u << sh) >> sh;
+        float4 sf = (fl & 2) ? float4(s) : max(float4(s) / sdiv, (float4)-1.0);
+        float4 uf = (fl & 2) ? float4(u) : float4(u) / udiv;
+        float4 f = (fl & 1) ? sf : uf;
+        if (comps == 1) v.x = f.x;
+        else if (comps == 2) v.xy = f.xy;
+        else if (comps == 3) v.xyz = f.xyz;
+        else v = f;
+        int exp_adjust = int(d.z << 16) >> 26;
+        if (exp_adjust != 0) v *= exp2(float(exp_adjust));
+    }
     return float4(Pick(v, d.w & 7), Pick(v, (d.w >> 3) & 7), Pick(v, (d.w >> 6) & 7), Pick(v, (d.w >> 9) & 7));
 }
-
-)";
-
-const char* kPixelPrelude = R"(static float4 oC[4];
-static float oDepth;
-
 )";
 
 class Translator {
@@ -454,6 +423,7 @@ private:
         Line("}");
     }
 
+    void Scan(const std::vector<Cf>& cfs);
     void EmitStraight(const std::vector<Cf>& cfs);
     void EmitDispatch(const std::vector<Cf>& cfs);
     bool EmitBranch(const Cf& cf, uint32_t index, uint32_t count);
@@ -465,8 +435,9 @@ private:
     void EmitWrite(const std::string& dst, uint32_t swizzle, const char* src);
     void NoteWrite(uint32_t reg, bool rel, bool x);
 
-    std::string Source(const Alu& a, int n, bool force_const);
+    std::string Source(const Alu& a, int n, bool force_const, uint32_t mask = 15);
     std::string VectorExpr(const Alu& a);
+    std::string VectorExprNarrow(const Alu& a, uint32_t width);
     bool FetchedSource(const Alu& a, int n) const;
     std::string CompareHook(const Alu& a);
     std::string Sampler(uint32_t t) const;
@@ -474,6 +445,7 @@ private:
     std::string Reg(uint32_t index, bool rel) const;
     uint32_t Binding(const Fetch& f);
     uint8_t DxbcSampler(const TextureBinding& b) const;
+    std::string LocalDecls() const;
     std::string Head() const;
     std::string Entry() const;
 
@@ -491,19 +463,270 @@ private:
     uint32_t coords_kept_ = 0;  // textures whose fetches keep their coordinates in g_tc<i>
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
+
+    bool branches_ = false;
+    bool reg_rel_ = false;
+    uint64_t reg_used_ = 0;
+    bool uses_consts_ = false;
+    bool uses_bool_const_ = false;
+    bool uses_loop_const_ = false;
+    bool uses_p_ = false;
+    bool writes_p_ = false;
+    bool uses_a0_ = false;
+    bool writes_a0_ = false;
+    bool uses_aL_ = false;
+    bool reads_ps_ = false;
+    bool uses_lod_ = false;
+    bool uses_grad_ = false;
+    bool uses_fltmax_ = false;
+    bool uses_xdot4_ = false;
+    bool uses_xdot3_ = false;
+    bool uses_xdot2_ = false;
+    bool uses_cube_ = false;
+    bool uses_cubedir_ = false;
+    bool uses_addr_ = false;
+    bool uses_pred_push_ = false;
+    bool uses_pred_set_ = false;
+    bool uses_pred_inv_ = false;
+    bool uses_pred_pop_ = false;
+    bool uses_pred_clr_ = false;
+    bool uses_pred_restore_ = false;
+    bool uses_maxa_ = false;
+    bool uses_maxas_ = false;
+    bool uses_ff_ = false;
+    bool uses_mulprev2_ = false;
+    bool uses_kill_ = false;
+    bool uses_vfetch_ = false;
+    bool uses_swizzled_ = false;
+    bool uses_s1_ = false;
+    bool uses_s2_ = false;
+    bool uses_s3_ = false;
+    bool uses_vt_ = false;
+    bool uses_sa_ = false;
+    bool uses_sb_ = false;
+    bool uses_st_ = false;
+    bool uses_fv_ = false;
 };
 
-std::string Translator::Reg(uint32_t index, bool rel) const {
-    return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
+void Translator::Scan(const std::vector<Cf>& cfs) {
+    if (!Pixel()) reg_used_ |= 1ull;
+    if (Pixel() && opt_.vpos_reg >= 0) reg_used_ |= 1ull << (opt_.vpos_reg & 63);
+
+    branches_ = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
+    for (const Cf& cf : cfs) {
+        uint32_t op = cf.Op();
+        if (op == kCfCondExec || op == kCfCondExecEnd || op == kCfCondExecPredClean || op == kCfCondExecPredCleanEnd) {
+            uses_bool_const_ = true;
+        } else if (op == kCfCondPredExec || op == kCfCondPredExecEnd) {
+            uses_p_ = true;
+        } else if (op == kCfLoopStart || op == kCfLoopEnd) {
+            uses_loop_const_ = true;
+            uses_aL_ = true;
+        } else if (op == kCfCondJmp || op == kCfCondCall) {
+            if (!cf.Unconditional()) {
+                if (cf.OnPredicate()) uses_p_ = true;
+                else uses_bool_const_ = true;
+            }
+        }
+        if (!cf.IsExec()) continue;
+        for (uint32_t k = 0; k < cf.Count(); k++) {
+            uint32_t at = cf.Address() + k;
+            if (size_t(at) * 3 + 3 > dwords_) break;
+            const uint32_t* w = code_ + at * 3;
+            if (cf.Serialize() >> (2 * k) & 1) {
+                Fetch f{w[0], w[1], w[2]};
+                if (f.Predicated()) uses_p_ = true;
+                if (f.SrcRel() || f.DstRel()) {
+                    reg_rel_ = true;
+                    uses_aL_ = true;
+                }
+                reg_used_ |= 1ull << (f.Src() & 63);
+                reg_used_ |= 1ull << (f.Dst() & 63);
+                if (f.Op() == kVertexFetch) {
+                    if (!Pixel()) uses_vfetch_ = true;
+                } else {
+                    uint32_t fop = f.Op();
+                    if (fop == kSetTexLod) uses_lod_ = true;
+                    else if (fop == kSetGradientsH || fop == kSetGradientsV) uses_grad_ = true;
+                    else if (fop == kTextureFetch || fop == kGetWeights || fop == kGetCompTexLod ||
+                             fop == kGetGradients) {
+                        if (f.Dimension() == kDimCube) uses_cubedir_ = true;
+                        if (f.RegisterLod()) uses_lod_ = true;
+                        if (f.RegisterGradients()) uses_grad_ = true;
+                        if (Dxbc() && fop == kTextureFetch) uses_swizzled_ = true;
+                    }
+                }
+            } else {
+                Alu a{w[0], w[1], w[2]};
+                if (a.Predicated()) uses_p_ = true;
+                uint32_t vop = a.VectorOp();
+                uint32_t sop = a.ScalarOp();
+                bool vector = a.VectorMask() || (vop >= kPredSetEPush && vop <= kKillNe) || vop == kMaxA;
+                bool scalar = sop != kRetainPrev || a.ScalarMask();
+                uint32_t used = vector ? VectorOperands(vop) : 0;
+                bool const_op = ScalarConstOp(sop);
+                for (int n = 1; n <= 3; n++) {
+                    bool scalar_reads = n == 3 && scalar && ScalarReadsSource(sop);
+                    if (uint32_t(n) <= used || scalar_reads) {
+                        if (uint32_t(n) <= used) {
+                            if (n == 1) uses_s1_ = true;
+                            if (n == 2) uses_s2_ = true;
+                            if (n == 3) uses_s3_ = true;
+                        }
+                        if (a.IsReg(n) && !(n == 3 && const_op)) {
+                            uint32_t r = a.Reg(n);
+                            if (r & 64) {
+                                reg_rel_ = true;
+                                uses_aL_ = true;
+                            }
+                            reg_used_ |= 1ull << (r & 63);
+                        } else {
+                            uses_consts_ = true;
+                            int slot = n == 1 ? 0 : (n == 2 ? !a.IsReg(1) : !(a.IsReg(1) && a.IsReg(2)));
+                            if (a.ConstRel(slot)) {
+                                if (a.ConstRelToA0()) uses_a0_ = true;
+                                else uses_aL_ = true;
+                            }
+                        }
+                    }
+                }
+                if (scalar && ScalarReadsSource(sop)) {
+                    uses_sa_ = true;
+                    if (ScalarReadsSb(sop)) uses_sb_ = true;
+                    if (const_op) {
+                        uint32_t swz = a.Swizzle(3);
+                        uint32_t reg = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
+                        reg_used_ |= 1ull << (reg & 63);
+                    }
+                }
+                if (vector) {
+                    uses_vt_ = true;
+                    switch (vop) {
+                        case kDot4: uses_xdot4_ = true; break;
+                        case kDot3: uses_xdot3_ = true; break;
+                        case kDot2Add: uses_xdot2_ = true; break;
+                        case kCube: uses_cube_ = true; break;
+                        case kPredSetEPush:
+                        case kPredSetNePush:
+                        case kPredSetGtPush:
+                        case kPredSetGtePush:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_push_ = true;
+                            break;
+                        case kKillE:
+                        case kKillGt:
+                        case kKillGte:
+                        case kKillNe:
+                            uses_kill_ = true;
+                            break;
+                        case kMaxA:
+                            uses_a0_ = true;
+                            writes_a0_ = true;
+                            uses_maxa_ = true;
+                            uses_addr_ = true;
+                            break;
+                        default: break;
+                    }
+                }
+                if (scalar) {
+                    uses_st_ = true;
+                    if (ScalarReadsPs(sop)) reads_ps_ = true;
+                    switch (sop) {
+                        case kMulPrev2:
+                            uses_mulprev2_ = true;
+                            uses_fltmax_ = true;
+                            break;
+                        case kLogClamp:
+                        case kRecipClamp:
+                        case kRecipSqClamp:
+                            uses_fltmax_ = true;
+                            break;
+                        case kRecipFf:
+                        case kRecipSqFf:
+                            uses_ff_ = true;
+                            break;
+                        case kMaxAS:
+                        case kMaxAFloorS:
+                            uses_a0_ = true;
+                            writes_a0_ = true;
+                            uses_maxas_ = true;
+                            uses_addr_ = true;
+                            break;
+                        case kPredSetE:
+                        case kPredSetNe:
+                        case kPredSetGt:
+                        case kPredSetGte:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_set_ = true;
+                            break;
+                        case kPredSetInv:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_inv_ = true;
+                            break;
+                        case kPredSetPop:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_pop_ = true;
+                            break;
+                        case kPredSetClr:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_clr_ = true;
+                            uses_fltmax_ = true;
+                            break;
+                        case kPredSetRestore:
+                            uses_p_ = true;
+                            writes_p_ = true;
+                            uses_pred_restore_ = true;
+                            break;
+                        case kKillES:
+                        case kKillGtS:
+                        case kKillGteS:
+                        case kKillNeS:
+                        case kKillOne:
+                            uses_kill_ = true;
+                            break;
+                        default: break;
+                    }
+                }
+                if (!a.Export()) {
+                    if (a.VectorMask()) {
+                        if (a.VectorDestRel()) {
+                            reg_rel_ = true;
+                            uses_aL_ = true;
+                        }
+                        reg_used_ |= 1ull << (a.VectorDest() & 63);
+                    }
+                    if (a.ScalarMask()) {
+                        if (a.ScalarDestRel()) {
+                            reg_rel_ = true;
+                            uses_aL_ = true;
+                        }
+                        reg_used_ |= 1ull << (a.ScalarDest() & 63);
+                    }
+                }
+            }
+        }
+        if (!branches_ && cf.EndsShader()) break;
+    }
 }
 
-// source n as a float4 before its swizzle; a constant's relative flag is picked by the sources before it, read or not
-std::string Translator::Source(const Alu& a, int n, bool force_const) {
+std::string Translator::Reg(uint32_t index, bool rel) const {
+    if (reg_rel_) return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
+    return F("r%u", index & 63);
+}
+
+// source n with only the lanes selected by mask (bit 0..3); a constant's relative flag is picked by sources before it
+std::string Translator::Source(const Alu& a, int n, bool force_const, uint32_t mask) {
     uint32_t reg = a.Reg(n);
     std::string s;
+    bool take_abs = false;
     if (a.IsReg(n) && !force_const) {
         s = Reg(reg & 63, reg & 64);
-        if (reg & 128) s = "abs(" + s + ")";
+        take_abs = (reg & 128) != 0;
     } else {
         int slot = n == 1 ? 0 : (n == 2 ? !a.IsReg(1) : !(a.IsReg(1) && a.IsReg(2)));
         if (a.ConstRel(slot)) {
@@ -513,11 +736,14 @@ std::string Translator::Source(const Alu& a, int n, bool force_const) {
             s = F("c[%u]", reg);
             info_.constants[reg / 128] |= 1ull << (reg / 2 % 64);
         }
-        if (a.AbsConstants()) s = "abs(" + s + ")";
+        take_abs = a.AbsConstants();
     }
     std::string swizzle = ".";
-    for (int i = 0; i < 4; i++) swizzle += kComp[(Bits(a.Swizzle(n), 2 * i, 2) + i) & 3];
+    for (int i = 0; i < 4; i++) {
+        if (mask >> i & 1) swizzle += kComp[(Bits(a.Swizzle(n), 2 * i, 2) + i) & 3];
+    }
     if (swizzle != ".xyzw") s += swizzle;
+    if (take_abs) s = "abs(" + s + ")";
     return a.Negate(n) ? "-" + s : s;
 }
 
@@ -550,7 +776,7 @@ std::string Translator::CompareHook(const Alu& a) {
     if (!flipped && !(FetchedSource(a, 2) && OneComponent(a, 1))) return {};
     int fetches = flipped ? 1 : 2;
     uint32_t t = fetched_[a.Reg(fetches) & 63] - 1u;
-    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "s2.x" : "s1.x", flipped};
+    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "a2.x" : "a1.x", flipped};
     std::string hooked = Hooks().Compare(site);
     hooked_ = hooked_ || !hooked.empty();
     return hooked;
@@ -558,36 +784,36 @@ std::string Translator::CompareHook(const Alu& a) {
 
 std::string Translator::VectorExpr(const Alu& a) {
     switch (a.VectorOp()) {
-        case kAdd: return "s1 + s2";
-        case kMul: return "xmul(s1, s2)";
-        case kMax: return "max(s1, s2)";
-        case kMin: return "min(s1, s2)";
-        case kSetE: return "float4(s1 == s2)";
-        case kSetGt: return "float4(s1 > s2)";
-        case kSetGte: return "float4(s1 >= s2)";
-        case kSetNe: return "float4(s1 != s2)";
-        case kFrac: return "frac(s1)";
-        case kTrunc: return "trunc(s1)";
-        case kFloor: return "floor(s1)";
-        case kMulAdd: return "xmul(s1, s2) + s3";
-        case kCndE: return "select(s1 == 0, s2, s3)";
-        case kCndGte: return "select(s1 >= 0, s2, s3)";
-        case kCndGt: return "select(s1 > 0, s2, s3)";
-        case kDot4: return "xdot4(s1, s2).xxxx";
-        case kDot3: return "xdot3(s1, s2).xxxx";
-        case kDot2Add: return "(xdot2(s1, s2) + s3.x).xxxx";
-        case kCube: return "Cube(s1)";
-        case kMax4: return "max(max(s1.x, s1.y), max(s1.z, s1.w)).xxxx";
-        case kPredSetEPush: return "PredPush(s1.w == 0 && s2.w == 0, s1.x == 0 && s2.x == 0, s1)";
-        case kPredSetNePush: return "PredPush(s1.w == 0 && s2.w != 0, s1.x == 0 && s2.x != 0, s1)";
-        case kPredSetGtPush: return "PredPush(s1.w == 0 && s2.w > 0, s1.x == 0 && s2.x > 0, s1)";
-        case kPredSetGtePush: return "PredPush(s1.w == 0 && s2.w >= 0, s1.x == 0 && s2.x >= 0, s1)";
-        case kKillE: return "Kill(any(s1 == s2))";
-        case kKillGt: return "Kill(any(s1 > s2))";
-        case kKillGte: return "Kill(any(s1 >= s2))";
-        case kKillNe: return "Kill(any(s1 != s2))";
-        case kDst: return "float4(1, xmul(s1.y, s2.y), s1.z, s2.w)";
-        case kMaxA: return "MaxA(s1, s2)";
+        case kAdd: return "a1 + a2";
+        case kMul: return "select(or(a1 == 0, a2 == 0), (float4)0, a1 * a2)";
+        case kMax: return "max(a1, a2)";
+        case kMin: return "min(a1, a2)";
+        case kSetE: return "float4(a1 == a2)";
+        case kSetGt: return "float4(a1 > a2)";
+        case kSetGte: return "float4(a1 >= a2)";
+        case kSetNe: return "float4(a1 != a2)";
+        case kFrac: return "frac(a1)";
+        case kTrunc: return "trunc(a1)";
+        case kFloor: return "floor(a1)";
+        case kMulAdd: return "select(or(a1 == 0, a2 == 0), (float4)0, a1 * a2) + a3";
+        case kCndE: return "select(a1 == 0, a2, a3)";
+        case kCndGte: return "select(a1 >= 0, a2, a3)";
+        case kCndGt: return "select(a1 > 0, a2, a3)";
+        case kDot4: return "xdot4(a1, a2).xxxx";
+        case kDot3: return "xdot3(a1, a2).xxxx";
+        case kDot2Add: return "(xdot2(a1, a2) + a3.x).xxxx";
+        case kCube: return "Cube(a1)";
+        case kMax4: return "max(max(a1.x, a1.y), max(a1.z, a1.w)).xxxx";
+        case kPredSetEPush: return "PredPush(a1.w == 0 && a2.w == 0, a1.x == 0 && a2.x == 0, a1)";
+        case kPredSetNePush: return "PredPush(a1.w == 0 && a2.w != 0, a1.x == 0 && a2.x != 0, a1)";
+        case kPredSetGtPush: return "PredPush(a1.w == 0 && a2.w > 0, a1.x == 0 && a2.x > 0, a1)";
+        case kPredSetGtePush: return "PredPush(a1.w == 0 && a2.w >= 0, a1.x == 0 && a2.x >= 0, a1)";
+        case kKillE: return "Kill(any(a1 == a2))";
+        case kKillGt: return "Kill(any(a1 > a2))";
+        case kKillGte: return "Kill(any(a1 >= a2))";
+        case kKillNe: return "Kill(any(a1 != a2))";
+        case kDst: return "float4(1, (a1.y == 0 || a2.y == 0) ? 0 : a1.y * a2.y, a1.z, a2.w)";
+        case kMaxA: return "MaxA(a1, a2)";
         default:
             info_.unknown++;
             return "(float4)0";
@@ -599,8 +825,8 @@ std::string Translator::ScalarExpr(const Alu& a) {
     switch (a.ScalarOp()) {
         case kAddS: return "sa + sb";
         case kAddPrev: return "sa + ps";
-        case kMulS: return "xmul(sa, sb)";
-        case kMulPrev: return "xmul(sa, ps)";
+        case kMulS: return "(sa == 0 || sb == 0) ? 0 : sa * sb";
+        case kMulPrev: return "(sa == 0 || ps == 0) ? 0 : sa * ps";
         case kMulPrev2: return "MulPrev2(sa, sb)";
         case kMaxS: return "max(sa, sb)";
         case kMinS: return "min(sa, sb)";
@@ -639,7 +865,7 @@ std::string Translator::ScalarExpr(const Alu& a) {
         case kKillOne: return "Kill(sa == 1)";
         case kSqrtIeee: return "sqrt(sa)";
         case kMulConst0:
-        case kMulConst1: return "xmul(sa, sb)";
+        case kMulConst1: return "(sa == 0 || sb == 0) ? 0 : sa * sb";
         case kAddConst0:
         case kAddConst1: return "sa + sb";
         case kSubConst0:
@@ -653,65 +879,141 @@ std::string Translator::ScalarExpr(const Alu& a) {
     }
 }
 
+std::string Translator::VectorExprNarrow(const Alu& a, uint32_t width) {
+    static const char* kLane[4] = {"", ".x", ".xy", ".xyz"};
+    static const char* kType[4] = {"", "float", "float2", "float3"};
+    const char* l = kLane[width];
+    const char* t = kType[width];
+    switch (a.VectorOp()) {
+        case kAdd: return F("a1%s + a2%s", l, l);
+        case kMul:
+            if (width == 1) return "(a1.x == 0 || a2.x == 0) ? 0 : a1.x * a2.x";
+            return F("select(or(a1%s == 0, a2%s == 0), (%s)0, a1%s * a2%s)", l, l, t, l, l);
+        case kMax: return F("max(a1%s, a2%s)", l, l);
+        case kMin: return F("min(a1%s, a2%s)", l, l);
+        case kSetE: return F("%s(a1%s == a2%s)", t, l, l);
+        case kSetGt: return F("%s(a1%s > a2%s)", t, l, l);
+        case kSetGte: return F("%s(a1%s >= a2%s)", t, l, l);
+        case kSetNe: return F("%s(a1%s != a2%s)", t, l, l);
+        case kFrac: return F("frac(a1%s)", l);
+        case kTrunc: return F("trunc(a1%s)", l);
+        case kFloor: return F("floor(a1%s)", l);
+        case kMulAdd:
+            if (width == 1) return "((a1.x == 0 || a2.x == 0) ? 0 : a1.x * a2.x) + a3.x";
+            return F("select(or(a1%s == 0, a2%s == 0), (%s)0, a1%s * a2%s) + a3%s", l, l, t, l, l, l);
+        case kCndE:
+            return width == 1 ? "(a1.x == 0 ? a2.x : a3.x)" : F("select(a1%s == 0, a2%s, a3%s)", l, l, l);
+        case kCndGte:
+            return width == 1 ? "(a1.x >= 0 ? a2.x : a3.x)" : F("select(a1%s >= 0, a2%s, a3%s)", l, l, l);
+        case kCndGt:
+            return width == 1 ? "(a1.x > 0 ? a2.x : a3.x)" : F("select(a1%s > 0, a2%s, a3%s)", l, l, l);
+        default:
+            return VectorExpr(a);
+    }
+}
+
 // both ops read the register file before either writes: results stay in vt and st until the end
 void Translator::EmitAlu(const Alu& a) {
-    Open(a.Predicated() ? (a.PredCondition() ? "if (p)" : "if (!p)") : "");
+    bool pred = a.Predicated();
+    if (pred) Open(a.PredCondition() ? "if (p)" : "if (!p)");
     uint32_t vop = a.VectorOp();
     uint32_t sop = a.ScalarOp();
     bool vector = a.VectorMask() || (vop >= kPredSetEPush && vop <= kKillNe) || vop == kMaxA;
     bool scalar = sop != kRetainPrev || a.ScalarMask();
     uint32_t used = vector ? VectorOperands(vop) : 0;
     bool const_op = ScalarConstOp(sop);
-    for (int n = 1; n <= 3; n++) {
-        bool scalar_reads = n == 3 && scalar && ScalarReadsSource(sop);
-        if (uint32_t(n) <= used || scalar_reads) {
-            Line(F("float4 s%d = %s;", n, Source(a, n, n == 3 && const_op).c_str()));
+
+    std::string compare = vector ? CompareHook(a) : std::string();
+    uint32_t vmask = a.VectorMask();
+    uint32_t vwidth = uint32_t((vmask & 1) + ((vmask >> 1) & 1) + ((vmask >> 2) & 1) + ((vmask >> 3) & 1));
+    bool narrow = vector && !a.Export() && compare.empty() && ComponentWiseVecOp(vop) && vwidth >= 1 && vwidth <= 3;
+    bool scalar_vec =
+        vector && !a.Export() && (vop == kDot4 || vop == kDot3 || vop == kDot2Add || vop == kMax4) && vmask != 0;
+
+    static const char* kPackLane[4] = {"", "x", "xy", "xyz"};
+    for (uint32_t n = 1; n <= used; n++) {
+        bool fc = (n == 3 && const_op);
+        if (narrow) {
+            Line(F("a%u.%s = %s;", n, kPackLane[vwidth], Source(a, int(n), fc, vmask).c_str()));
+        } else {
+            Line(F("a%u = %s;", n, Source(a, int(n), fc).c_str()));
         }
     }
     if (scalar && ScalarReadsSource(sop)) {
-        Line("float sa = s3.w;");
-        if (const_op) {
-            // the register's number hides in the opcode's low bit, the source select and the middle swizzle bits
-            uint32_t swz = a.Swizzle(3);
-            uint32_t reg = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
-            std::string sb = F("r[%u].%c", reg, kComp[Bits(swz, 0, 2)]);
-            // the register takes the constant's abs and negate
-            if (a.AbsConstants()) sb = "abs(" + sb + ")";
-            if (a.Negate(3)) sb = "-" + sb;
-            Line("float sb = " + sb + ";");
-        } else {
-            Line("float sb = s3.x;");
+        Line(F("sa = %s;", Source(a, 3, const_op, 8u).c_str()));
+        if (ScalarReadsSb(sop)) {
+            if (const_op) {
+                // the register's number hides in the opcode's low bit, the source select and the middle swizzle bits
+                uint32_t swz = a.Swizzle(3);
+                uint32_t reg = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
+                std::string sb = F("%s.%c", Reg(reg, false).c_str(), kComp[Bits(swz, 0, 2)]);
+                // the register takes the constant's abs and negate
+                if (a.AbsConstants()) sb = "abs(" + sb + ")";
+                if (a.Negate(3)) sb = "-" + sb;
+                Line("sb = " + sb + ";");
+            } else {
+                Line(F("sb = %s;", Source(a, 3, false, 1u).c_str()));
+            }
         }
     }
     if (vector) {
-        std::string compare = CompareHook(a);
-        Line(F("float4 vt = %s;", compare.empty() ? VectorExpr(a).c_str() : compare.c_str()));
-        if (a.VectorClamp()) Line("vt = saturate(vt);");
+        if (narrow) {
+            std::string expr = VectorExprNarrow(a, vwidth);
+            const char* pl = kPackLane[vwidth];
+            if (a.VectorClamp()) Line(F("vt.%s = saturate(%s);", pl, expr.c_str()));
+            else Line(F("vt.%s = %s;", pl, expr.c_str()));
+        } else if (scalar_vec) {
+            std::string expr;
+            if (vop == kDot4) expr = "xdot4(a1, a2)";
+            else if (vop == kDot3) expr = "xdot3(a1, a2)";
+            else if (vop == kDot2Add) expr = "xdot2(a1, a2) + a3.x";
+            else expr = "max(max(a1.x, a1.y), max(a1.z, a1.w))";
+            if (a.VectorClamp()) Line(F("vt.x = saturate(%s);", expr.c_str()));
+            else Line(F("vt.x = %s;", expr.c_str()));
+        } else {
+            std::string expr = compare.empty() ? VectorExpr(a) : compare;
+            if (a.VectorClamp()) Line(F("vt = saturate(%s);", expr.c_str()));
+            else Line(F("vt = %s;", expr.c_str()));
+        }
     }
     if (scalar) {
-        Line(F("float st = %s;", ScalarExpr(a).c_str()));
-        if (a.ScalarClamp()) Line("st = saturate(st);");
+        std::string expr = ScalarExpr(a);
+        if (a.ScalarClamp()) Line(F("st = saturate(%s);", expr.c_str()));
+        else Line(F("st = %s;", expr.c_str()));
     }
     if (a.Export()) {
         EmitExport(a, vector, scalar);
     } else {
         static const char* kMasks[16] = {"",   "x",   "y",   "xy",   "z",   "xz",   "yz",   "xyz",
                                          "w",  "xw",  "yw",  "xyw",  "zw",  "xzw",  "yzw",  "xyzw"};
-        if (a.VectorMask() && !a.VectorDestRel()) fetched_[a.VectorDest() & 63] = 0;
+        if (vmask && !a.VectorDestRel()) fetched_[a.VectorDest() & 63] = 0;
         if (a.ScalarMask() && !a.ScalarDestRel()) fetched_[a.ScalarDest() & 63] = 0;
-        if (a.VectorMask()) {
-            const char* m = kMasks[a.VectorMask()];
-            Line(F("%s.%s = vt.%s;", Reg(a.VectorDest(), a.VectorDestRel()).c_str(), m, m));
-            NoteWrite(a.VectorDest(), a.VectorDestRel(), a.VectorMask() & 1);
+        if (vmask) {
+            std::string dst = Reg(a.VectorDest(), a.VectorDestRel());
+            if (narrow) {
+                Line(F("%s.%s = vt.%s;", dst.c_str(), kMasks[vmask], kPackLane[vwidth]));
+            } else if (scalar_vec) {
+                Line(F("%s.%s = vt.x;", dst.c_str(), kMasks[vmask]));
+            } else if (vmask == 15) {
+                Line(F("%s = vt;", dst.c_str()));
+            } else {
+                const char* m = kMasks[vmask];
+                Line(F("%s.%s = vt.%s;", dst.c_str(), m, m));
+            }
+            NoteWrite(a.VectorDest(), a.VectorDestRel(), vmask & 1);
         }
         if (a.ScalarMask()) {
             Line(F("%s.%s = st;", Reg(a.ScalarDest(), a.ScalarDestRel()).c_str(), kMasks[a.ScalarMask()]));
             NoteWrite(a.ScalarDest(), a.ScalarDestRel(), a.ScalarMask() & 1);
         }
     }
-    if (scalar && sop != kRetainPrev) Line("ps = st;");
-    Line("CommitAlu();");
-    Close();
+    if (reads_ps_ && scalar && sop != kRetainPrev) Line("ps = st;");
+    bool sets_p =
+        (vector && vop >= kPredSetEPush && vop <= kPredSetGtePush) || (scalar && sop >= kPredSetE && sop <= kPredSetRestore);
+    bool sets_a0 = (vector && vop == kMaxA) || (scalar && (sop == kMaxAS || sop == kMaxAFloorS));
+    if (sets_p) Line("p = pn;");
+    if (sets_a0) Line("a0 = a0n;");
+    if (pred) Close();
 }
 
 // an export takes the vector result where only its mask is set, the scalar where only the scalar's is, 1 where both are;
@@ -722,10 +1024,11 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
     if (!Pixel() && d == kExportPosition) {
         target = "o_pos";
     } else if (!Pixel() && d < kInterpolators) {
-        target = F("o[%u]", opt_.export_map[d] & 15);
-        info_.exports |= 1u << (opt_.export_map[d] & 15);
+        uint32_t slot = opt_.export_map[d] & 15;
+        target = branches_ ? F("o%u", slot) : F("o[%u]", slot);
+        info_.exports |= 1u << slot;
     } else if (Pixel() && d < kColorTargets) {
-        target = F("oC[%u]", d);
+        target = branches_ ? F("oC%u", d) : F("oC[%u]", d);
         info_.exports |= 1u << d;
     } else if (Pixel() && d == kExportDepth) {
         info_.writes_depth = true;
@@ -739,6 +1042,10 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
     uint32_t vm = vector ? a.VectorMask() : 0;
     uint32_t sm = scalar ? a.ScalarMask() : 0;
     uint32_t zero = a.ScalarDestRel() ? ~(a.VectorMask() | a.ScalarMask()) : 0;
+    if (zero == 0 && sm == 0 && vm == 15) {
+        Line(F("%s = vt;", target.c_str()));
+        return;
+    }
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t bit = 1u << i;
         if (zero & bit) Line(F("%s.%c = 0;", target.c_str(), kComp[i]));
@@ -750,6 +1057,38 @@ void Translator::EmitExport(const Alu& a, bool vector, bool scalar) {
 
 // dst.c = src's selected component per the fetch's 3 bit selects: 0 to 3, 4 and 6 zero, 5 one, 7 leaves it
 void Translator::EmitWrite(const std::string& dst, uint32_t swizzle, const char* src) {
+    bool pure_src = true;
+    bool all_written = true;
+    std::string dmask, sswz;
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t s = Bits(swizzle, 3 * i, 3);
+        if (s == 7) {
+            all_written = false;
+        } else if (s < 4) {
+            dmask += kComp[i];
+            sswz += kComp[s];
+        } else {
+            pure_src = false;
+        }
+    }
+    if (pure_src) {
+        if (dmask.empty()) return;
+        if (dmask == "xyzw" && sswz == "xyzw") Line(F("%s = %s;", dst.c_str(), src));
+        else if (dmask == "xyzw") Line(F("%s = %s.%s;", dst.c_str(), src, sswz.c_str()));
+        else Line(F("%s.%s = %s.%s;", dst.c_str(), dmask.c_str(), src, sswz.c_str()));
+        return;
+    }
+    if (all_written) {
+        std::string parts[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            uint32_t s = Bits(swizzle, 3 * i, 3);
+            if (s < 4) parts[i] = F("%s.%c", src, kComp[s]);
+            else parts[i] = (s == 5 ? "1" : "0");
+        }
+        Line(F("%s = float4(%s, %s, %s, %s);", dst.c_str(), parts[0].c_str(), parts[1].c_str(), parts[2].c_str(),
+               parts[3].c_str()));
+        return;
+    }
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t s = Bits(swizzle, 3 * i, 3);
         if (s < 4) Line(F("%s.%c = %s.%c;", dst.c_str(), kComp[i], src, kComp[s]));
@@ -771,12 +1110,14 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     if (!own_index) info_.fetch_anywhere = true;
     uint32_t k = uint32_t(info_.fetches.size());
     info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
-    Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
+    uses_fv_ = true;
+    bool pred = f.Predicated();
+    if (pred) Open(f.PredCondition() ? "if (p)" : "if (!p)");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
-    Line(F("float4 fv = VertexFetch(%u, %s);", k, index.c_str()));
+    Line(F("fv = VertexFetch(%u, %s);", k, index.c_str()));
     EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "fv");
     NoteWrite(f.Dst(), f.DstRel(), Bits(f.DstSwizzle(), 0, 3) != 7);
-    Close();
+    if (pred) Close();
 }
 
 uint32_t Translator::Binding(const Fetch& f) {
@@ -830,15 +1171,18 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         bool cube = dim == kDimCube;
         bool volume = dim == kDim3D && !opt_.flat[t & 31];
         const char* uvt = volume ? "float3" : "float2";
-        if (volume) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
-        else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
+        int32_t ox = f.Offset(0);
+        int32_t oy = f.Offset(1);
+        int32_t oz = f.Offset(2);
+        bool need_size = (op == kGetWeights) || (!cube && (f.Unnormalized() || ox || oy || oz));
+        if (need_size) {
+            if (volume) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
+            else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
+        }
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
         else Line(F("%s uv = tc.%s;", uvt, volume ? "xyz" : "xy"));
         if (f.Unnormalized() && !cube) Line("uv /= size;");
-        int32_t ox = f.Offset(0);
-        int32_t oy = f.Offset(1);
-        int32_t oz = f.Offset(2);
         if (!cube && (ox || oy || oz)) {
             Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
                         : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
@@ -886,12 +1230,13 @@ void Translator::EmitTextureFetch(const Fetch& f) {
 
 void Translator::EmitExec(const Cf& cf) {
     uint32_t op = cf.Op();
+    bool cond = false;
     if (op == kCfCondExec || op == kCfCondExecEnd || op == kCfCondExecPredClean || op == kCfCondExecPredCleanEnd) {
         Open(F("if (BoolConst(%u) == %s)", cf.BoolIndex(), cf.Condition() ? "true" : "false"));
+        cond = true;
     } else if (op == kCfCondPredExec || op == kCfCondPredExecEnd) {
         Open(cf.Condition() ? "if (p)" : "if (!p)");
-    } else {
-        Open("");
+        cond = true;
     }
     for (uint32_t k = 0; k < cf.Count(); k++) {
         uint32_t at = cf.Address() + k;
@@ -908,7 +1253,7 @@ void Translator::EmitExec(const Cf& cf) {
             EmitAlu(Alu{w[0], w[1], w[2]});
         }
     }
-    Close();
+    if (cond) Close();
 }
 
 // no jumps, calls or loops: the execs in order
@@ -1031,49 +1376,130 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
     Close();
 }
 
-// helpers the ALU expressions call, which set the pending predicate, address register and kill
-std::string Translator::Head() const {
-    std::string s = Dxbc() ? kDxbcPrelude : "";
-    s += kPrelude + Hooks().Constants() + kPreludeEnd;
-    std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
-    // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants
-    if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
-    if (Spirv() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, "t0");
-    if (Spirv() && Pixel()) s.replace(s.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
-    s += stage;
-    s += R"(static bool pn;
-static bool pn_set;
-static int a0n;
-static bool a0n_set;
+std::string Translator::LocalDecls() const {
+    std::string s;
+    std::string f4;
+    if (uses_s1_) f4 += (f4.empty() ? "" : ", ") + std::string("a1 = 0");
+    if (uses_s2_) f4 += (f4.empty() ? "" : ", ") + std::string("a2 = 0");
+    if (uses_s3_) f4 += (f4.empty() ? "" : ", ") + std::string("a3 = 0");
+    if (uses_vt_) f4 += (f4.empty() ? "" : ", ") + std::string("vt = 0");
+    if (uses_fv_) f4 += (f4.empty() ? "" : ", ") + std::string("fv = 0");
+    if (!f4.empty()) s += "    float4 " + f4 + ";\n";
+    std::string f1;
+    if (uses_sa_) f1 += (f1.empty() ? "" : ", ") + std::string("sa = 0");
+    if (uses_sb_) f1 += (f1.empty() ? "" : ", ") + std::string("sb = 0");
+    if (uses_st_) f1 += (f1.empty() ? "" : ", ") + std::string("st = 0");
+    if (!f1.empty()) s += "    float " + f1 + ";\n";
+    return s;
+}
 
-// the predicate tests w, the result x: src1 w must be 0 and src2 w passes the compare
-float4 PredPush(bool c, bool zero, float4 s1) { pn = c; pn_set = true; return zero ? (float4)0 : (s1.x + 1).xxxx; }
-float PredSet(bool c) { pn = c; pn_set = true; return c ? 0 : 1; }
-float PredSetInv(float a) { pn = a == 1; pn_set = true; return pn ? 0 : (a == 0 ? 1 : a); }
-float PredSetPop(float a) { float v = a - 1; pn = v <= 0; pn_set = true; return pn ? 0 : v; }
-float PredSetClr() { pn = false; pn_set = true; return kFltMax; }
-float PredSetRestore(float a) { pn = a == 0; pn_set = true; return pn ? 0 : a; }
-float4 MaxA(float4 s1, float4 s2) { a0n = AddressReg(s1.w); a0n_set = true; return max(s1, s2); }
-float MaxAS(float a, float b, bool floor_only) {
-    a0n = floor_only ? clamp(int(floor(a)), -256, 255) : AddressReg(a);
-    a0n_set = true;
-    return max(a, b);
-}
-float Ff(float v) { return isinf(v) ? 0 : v; }
-float MulPrev2(float a, float b) {
-    bool bad = ps == -kFltMax || isinf(ps) || isnan(ps) || isinf(b) || isnan(b) || b <= 0;
-    return bad ? -kFltMax : xmul(a, ps);
-}
-void CommitAlu() {
-    if (pn_set) p = pn;
-    if (a0n_set) a0 = a0n;
-    pn_set = false;
-    a0n_set = false;
+std::string Translator::Head() const {
+    std::string s;
+    if (Dxbc()) s += kDxbcDefines;
+    if (uses_consts_) {
+        std::string cb = kCbufferConsts;
+        if (Spirv() && Pixel()) cb.replace(cb.find("register(b0)"), 12, F("register(b%u)", kSpirvPixelFloats));
+        s += cb;
+    }
+    if (uses_bool_const_ || uses_loop_const_) s += kCbufferFlow;
+    s += kCbufferDrawHead + Hooks().Constants() + kCbufferDrawTail;
+    if (Dxbc() && uses_swizzled_) s += kDxbcSwizzles;
+
+    if (branches_) {
+        if (reg_rel_) {
+            s += "static float4 r[64];\n";
+        } else {
+            for (uint32_t i = 0; i < 64; i++) {
+                if (reg_used_ >> i & 1) s += F("static float4 r%u;\n", i);
+            }
+        }
+        if (Pixel()) {
+            s += "static float4 oC0 = 0, oC1 = 0, oC2 = 0, oC3 = 0;\n";
+            if (info_.writes_depth) s += "static float oDepth = 0;\n";
+        } else {
+            s += "static float4 o_pos = 0;\n";
+            for (uint32_t i = 0; i < kInterpolators; i++) {
+                if (info_.exports >> i & 1) s += F("static float4 o%u = 0;\n", i);
+            }
+        }
+    }
+    if (reads_ps_) s += "static float ps;\n";
+    if (uses_p_) s += "static bool p;\n";
+    if (writes_p_) s += "static bool pn;\n";
+    if (uses_a0_) s += "static int a0;\n";
+    if (writes_a0_) s += "static int a0n;\n";
+    if (uses_aL_) s += "static int aL;\n";
+    if (uses_lod_) s += "static float lod;\n";
+    if (uses_grad_) s += "static float4 grad_h;\nstatic float4 grad_v;\n";
+    if (uses_fltmax_) s += "static const float kFltMax = 3.402823466e38;\n";
+
+    if (uses_bool_const_) s += "bool BoolConst(uint i) { return ((g_bools[i >> 7][(i >> 5) & 3] >> (i & 31)) & 1) != 0; }\n";
+    if (uses_loop_const_) s += "uint LoopConst(uint i) { return g_loops[i >> 2][i & 3]; }\n";
+
+    if (uses_xdot4_) {
+        s += "float xdot4(float4 a, float4 b) { float4 m = select(or(a == 0, b == 0), (float4)0, a * b); return m.x + m.y + m.z + m.w; }\n";
+    }
+    if (uses_xdot3_) {
+        s += "float xdot3(float4 a, float4 b) { float4 m = select(or(a == 0, b == 0), (float4)0, a * b); return m.x + m.y + m.z; }\n";
+    }
+    if (uses_xdot2_) {
+        s += "float xdot2(float4 a, float4 b) { float4 m = select(or(a == 0, b == 0), (float4)0, a * b); return m.x + m.y; }\n";
+    }
+    if (uses_addr_) s += "int AddressReg(float v) { return clamp(int(floor(v + 0.5)), -256, 255); }\n";
+    if (uses_cube_) {
+        s += R"(float4 Cube(float4 s1) {
+    float3 v = float3(s1.z, s1.w, s1.x);
+    float3 m = abs(v);
+    if (m.z >= m.x && m.z >= m.y) return float4(-v.y, v.z < 0 ? -v.x : v.x, 2 * v.z, v.z < 0 ? 5 : 4);
+    if (m.y >= m.x) return float4(v.y < 0 ? -v.z : v.z, v.x, 2 * v.y, v.y < 0 ? 3 : 2);
+    return float4(-v.y, v.x < 0 ? v.z : -v.z, 2 * v.x, v.x < 0 ? 1 : 0);
 }
 )";
-    s += Pixel() ? "float Kill(bool c) { if (c) discard; return c ? 1 : 0; }\n"
-                 : "float Kill(bool c) { return c ? 1 : 0; }\n";
-    if (opt_.sampler_heap) s += F("SamplerState g_samplers[%u] : register(s0, space1);\n", kSamplerHeapSlots);
+    }
+    if (uses_cubedir_) {
+        s += R"(float3 CubeDir(float3 c) {
+    float s = c.x * 2 - 3;
+    float t = c.y * 2 - 3;
+    switch (uint(c.z)) {
+        case 0: return float3(1, -t, -s);
+        case 1: return float3(-1, -t, s);
+        case 2: return float3(s, 1, t);
+        case 3: return float3(s, -1, -t);
+        case 4: return float3(s, -t, 1);
+        default: return float3(-s, -t, -1);
+    }
+}
+)";
+    }
+    if (!Pixel() && uses_vfetch_) {
+        std::string vf = kVertexFetchHelpers;
+        if (Dxbc()) vf.replace(vf.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
+        if (Spirv()) vf.replace(vf.find("t0, space1"), 10, "t0");
+        s += vf;
+    }
+    if (uses_pred_push_) {
+        s += "float4 PredPush(bool c, bool zero, float4 s1) { pn = c; return zero ? (float4)0 : (s1.x + 1).xxxx; }\n";
+    }
+    if (uses_pred_set_) s += "float PredSet(bool c) { pn = c; return c ? 0 : 1; }\n";
+    if (uses_pred_inv_) s += "float PredSetInv(float a) { pn = a == 1; return pn ? 0 : (a == 0 ? 1 : a); }\n";
+    if (uses_pred_pop_) s += "float PredSetPop(float a) { float v = a - 1; pn = v <= 0; return pn ? 0 : v; }\n";
+    if (uses_pred_clr_) s += "float PredSetClr() { pn = false; return kFltMax; }\n";
+    if (uses_pred_restore_) s += "float PredSetRestore(float a) { pn = a == 0; return pn ? 0 : a; }\n";
+    if (uses_maxa_) s += "float4 MaxA(float4 s1, float4 s2) { a0n = AddressReg(s1.w); return max(s1, s2); }\n";
+    if (uses_maxas_) {
+        s += "float MaxAS(float a, float b, bool floor_only) { a0n = floor_only ? clamp(int(floor(a)), -256, 255) : AddressReg(a); return max(a, b); }\n";
+    }
+    if (uses_ff_) s += "float Ff(float v) { return isinf(v) ? 0 : v; }\n";
+    if (uses_mulprev2_) {
+        s += "float MulPrev2(float a, float b) { bool bad = ps == -kFltMax || isinf(ps) || isnan(ps) || isinf(b) || isnan(b) || b <= 0; return bad ? -kFltMax : ((a == 0 || ps == 0) ? 0 : a * ps); }\n";
+    }
+    if (uses_kill_) {
+        s += Pixel() ? "float Kill(bool c) { if (c) discard; return c ? 1 : 0; }\n"
+                     : "float Kill(bool c) { return c ? 1 : 0; }\n";
+    }
+    if (opt_.sampler_heap && !info_.textures.empty()) {
+        s += F("SamplerState g_samplers[%u] : register(s0, space1);\n", kSamplerHeapSlots);
+    }
     for (uint32_t i = 0; i < 32; i++) {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
@@ -1090,7 +1516,7 @@ void CommitAlu() {
 
 std::string Translator::Entry() const {
     if (!Pixel()) {
-        return R"(
+        std::string s = R"(
 struct VOut {
     float4 pos : SV_Position;
     float4 o[16] : TEXCOORD0;
@@ -1099,11 +1525,23 @@ struct VOut {
 };
 
 VOut main(uint id : SV_VertexID) {
-    // SV_VertexID leaves out the draw's base vertex
-    r[0].x = float(int(id) + g_base_vertex);
-    Run();
-    float4 pos = o_pos;
-)" + Hooks().Position() + R"(    // VTX_W0_FMT clear: w is given as 1/w
+)";
+        if (!branches_) {
+            if (reg_rel_) {
+                s += "    float4 r[64] = (float4[64])0;\n";
+            } else {
+                for (uint32_t i = 0; i < 64; i++) {
+                    if (reg_used_ >> i & 1) s += F("    float4 r%u = (float4)0;\n", i);
+                }
+            }
+            s += "    float4 o_pos = (float4)0;\n";
+            s += "    float4 o[16] = (float4[16])0;\n";
+            s += LocalDecls();
+        }
+        s += F("    %s.x = float(int(id) + g_base_vertex);\n", Reg(0, false).c_str());
+        if (branches_) s += "    Run();\n";
+        else s += body_;
+        s += "    float4 pos = o_pos;\n" + Hooks().Position() + R"(    // VTX_W0_FMT clear: w is given as 1/w
     if (!(g_vtx_fmt & 4)) pos.w = 1 / pos.w;
     if ((g_vtx_fmt & 1) && (pos.w == 0 || !isfinite(pos.w))) pos.w = 1;
     // xy and z given already divided by w go back to clip space so the host's divide returns them
@@ -1116,10 +1554,17 @@ VOut main(uint id : SV_VertexID) {
     // depth stored reversed
     pos.z = pos.w - pos.z;
     v.pos = pos;
-    v.o = o;
-    return v;
-}
 )";
+        if (branches_) {
+            s += "    v.o = (float4[16])0;\n";
+            for (uint32_t i = 0; i < kInterpolators; i++) {
+                if (info_.exports >> i & 1) s += F("    v.o[%u] = o%u;\n", i, i);
+            }
+        } else {
+            s += "    v.o = o;\n";
+        }
+        s += "    return v;\n}\n";
+        return s;
     }
     std::string s = R"(
 struct PIn {
@@ -1135,21 +1580,53 @@ struct POut {
     }
     if (info_.writes_depth) s += "    float depth : SV_Depth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    float4 c0 : SV_Target0;\n";
-    s += R"(};
-
-POut main(PIn i) {
-    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
-    if (g_input_shift != 0) {
-        [unroll] for (uint k = 0; k < 16; k++) r[k] -= (ddx_fine(i.v[k]) + ddy_fine(i.v[k])) * g_input_shift;
+    s += "};\n\nPOut main(PIn i) {\n";
+    if (!branches_) {
+        if (reg_rel_) {
+            s += "    float4 r[64] = (float4[64])0;\n";
+        } else {
+            for (uint32_t k = 0; k < 64; k++) {
+                if (reg_used_ >> k & 1) s += F("    float4 r%u = (float4)0;\n", k);
+            }
+        }
+        s += "    float4 oC[4] = (float4[4])0;\n";
+        if (info_.writes_depth) s += "    float oDepth = 0;\n";
+        s += LocalDecls();
     }
-)";
+    if (reg_rel_) {
+        s += "    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];\n";
+        s += "    if (g_input_shift != 0) {\n";
+        s += "        [unroll] for (uint k = 0; k < 16; k++) r[k] -= (ddx_fine(i.v[k]) + ddy_fine(i.v[k])) * g_input_shift;\n";
+        s += "    }\n";
+    } else {
+        uint32_t interp_mask = uint32_t(reg_used_ & 0xFFFFu);
+        if (opt_.vpos_reg >= 0 && opt_.vpos_reg < 16) interp_mask &= ~(1u << opt_.vpos_reg);
+        for (uint32_t k = 0; k < 16; k++) {
+            if (interp_mask >> k & 1) s += F("    r%u = i.v[%u];\n", k, k);
+        }
+        if (interp_mask) {
+            s += "    if (g_input_shift != 0) {\n";
+            for (uint32_t k = 0; k < 16; k++) {
+                if (interp_mask >> k & 1) {
+                    s += F("        r%u -= (ddx_fine(i.v[%u]) + ddy_fine(i.v[%u])) * g_input_shift;\n", k, k, k);
+                }
+            }
+            s += "    }\n";
+        }
+    }
     // VPOS as whole pixels, VFACE in the sign of x as the console hands them over
     if (opt_.vpos_reg >= 0) {
         s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
-        s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
+        s += F("    %s = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n",
+               Reg(uint32_t(opt_.vpos_reg & 63), false).c_str());
     }
     if (hooked_) s += "    g_pixel = i.pos.xy;\n";
-    s += "    Run();\n";
+    if (branches_) {
+        s += "    Run();\n";
+        s += "    float4 oC[4] = {oC0, oC1, oC2, oC3};\n";
+    } else {
+        s += body_;
+    }
     s += Hooks().Output();
     if (opt_.alpha_test) {
         s += R"(    float a = oC[0].a;
@@ -1178,12 +1655,13 @@ POut main(PIn i) {
 
 std::string Translator::Translate() {
     std::vector<Cf> cfs = ParseControlFlow(code_, dwords_);
-    bool branches = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
+    Scan(cfs);
     indent_ = 1;
-    if (branches) EmitDispatch(cfs);
+    if (branches_) EmitDispatch(cfs);
     else EmitStraight(cfs);
-    info_.kills = body_.find("Kill(") != std::string::npos;
-    return Head() + "\nvoid Run() {\n" + body_ + "}\n" + Entry();
+    info_.kills = uses_kill_;
+    if (branches_) return Head() + "\nvoid Run() {\n" + LocalDecls() + body_ + "}\n" + Entry();
+    return Head() + Entry();
 }
 
 }  // namespace

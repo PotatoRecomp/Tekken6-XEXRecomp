@@ -3,6 +3,7 @@
 #include <queue>
 #include <thread>
 
+#include "gpu/prof.h"
 #include "kernel/kernel.h"
 
 namespace kernel {
@@ -376,14 +377,22 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
 
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
     SuspendPoint();
+    int64_t t0 = gpu::prof::Enabled() ? gpu::prof::NowNs() : 0;
     uint32_t r = WaitFor(objs, wait_all, timeout, alertable);
+    if (t0) {
+        if (Thread* t = Current()) gpu::prof::OnGuestWaitNs(t->id, gpu::prof::NowNs() - t0, false);
+    }
     SuspendPoint();
     return r;
 }
 
 uint32_t SignalAndWait(Object& signal, const ObjectRef& wait, int64_t timeout, bool alertable) {
     SuspendPoint();
+    int64_t t0 = gpu::prof::Enabled() ? gpu::prof::NowNs() : 0;
     uint32_t r = WaitFor({wait}, false, timeout, alertable, &signal);
+    if (t0) {
+        if (Thread* t = Current()) gpu::prof::OnGuestWaitNs(t->id, gpu::prof::NowNs() - t0, false);
+    }
     SuspendPoint();
     return r;
 }

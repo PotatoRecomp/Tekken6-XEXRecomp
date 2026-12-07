@@ -22,6 +22,7 @@
 #include "audio/xaudio2.h"
 #include "core/input.h"
 #include "gpu/backend.h"
+#include "gpu/manifest.h"
 
 namespace t6::menu {
 
@@ -72,7 +73,7 @@ constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, app::kFpsCa
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 constexpr const char* kMsaaNames[] = {"OFF", "2x", "4x", "8x"};
 constexpr uint32_t kAaValues[] = {0, 1, 2, 3, 4};
-constexpr const char* kAaNames[] = {"OFF", "FXAA (LOW)", "FXAA (HIGH)", "CAS SHARPEN", "FXAA + CAS"};
+constexpr const char* kAaNames[] = {"OFF", "FXAA 2x", "FXAA 4x", "CAS SHARPEN", "FXAA + CAS"};
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
 constexpr const char* kAnisoNames[] = {"GAME DEFAULT", "2x", "4x", "8x", "16x"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround,
@@ -522,6 +523,26 @@ void DrawUi(double fps) {
     else io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.KeyRepeatRate = 0.1f;
     io.FontGlobalScale = std::max(1.0f, io.DisplaySize.y / 720.0f);
+    if (gpu::manifest::PrebuildStatus ps = gpu::manifest::Status(); ps.active && ps.total > 0) {
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        float em = ImGui::GetFontSize();
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + em, vp->Pos.y + vp->Size.y - em), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, kPanelBg);
+        ImGui::PushStyleColor(ImGuiCol_Border, kBorder);
+        ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.7f, em * 0.4f));
+        constexpr ImGuiWindowFlags kOverlayFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+        if (ImGui::Begin("##shader_prebuild", nullptr, kOverlayFlags)) {
+            ImGui::Text("Building shaders: %u / %u", ps.done, ps.total);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(3);
+    }
     if (open) {
         if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
             Toggle();

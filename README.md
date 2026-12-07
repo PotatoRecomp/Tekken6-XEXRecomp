@@ -25,9 +25,9 @@ This port was created using the [Xbox 360 XEX Recomp](https://github.com/TGP482/
 
 ### Graphics
 - **Renderer** - Switch live between Direct3D 12, Direct3D 11 and Vulkan without restarting.
-- **Anti-Aliasing** - Choose between Off (raw sharp), FXAA (Low), FXAA (High), CAS Sharpen (AMD FidelityFX Contrast Adaptive Sharpening), or FXAA + CAS.
+- **Anti-Aliasing** - Choose between Off (raw sharp), FXAA 2x, FXAA 4x, CAS Sharpen (AMD FidelityFX Contrast Adaptive Sharpening), or FXAA + CAS.
 - **Async Shaders** - Compiles shaders in the background to prevent frame-time hitches.
-- **Multisample Antialiasing (MSAA)** - Enables 2x, 4x or 8x MSAA on multisampled render targets.
+- **Multisample Antialiasing (MSAA)** - Enables 2x, 4x or 8x MSAA on render targets.
 - **Anisotropic Filtering** - Forces 2x, 4x, 8x or 16x anisotropic filtering on all textures.
 
 ### Textures

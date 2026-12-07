@@ -25,6 +25,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/prof.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
 
@@ -723,7 +724,9 @@ private:
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
+                int64_t wait_t0 = prof::Enabled() ? prof::NowNs() : 0;
                 ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (wait_t0) prof::OnRenderIdleNs(prof::NowNs() - wait_t0);
                 if (queue_.empty()) return;
                 Take(batch, gather);
             }

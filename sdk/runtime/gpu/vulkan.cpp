@@ -6,6 +6,8 @@
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
 #include "gpu/latency.h"
+#include "gpu/manifest.h"
+#include "gpu/prof.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/vulkan_api.h"
@@ -550,6 +552,7 @@ struct Variant {
     std::atomic<bool> building{false};  // compiling on a build thread; spirv is read once it is done
     Wanted wanted{0};                   // when a draw last asked for it while still building
     VkShaderModule module = VK_NULL_HANDLE;  // made on the render thread
+    bool manifest_recorded = false;
 };
 
 // the variants this renderer built for a shader
@@ -661,8 +664,12 @@ float4 resolve(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
     float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
+    if (opts.y != 0) {
+        c = img.Load(at, 0);
+    } else {
+        for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+        c /= opts.x;
+    }
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
@@ -879,7 +886,7 @@ private:
     void ClearSpan(const Target& cleared, uint32_t flags, const float color[4], float z, uint8_t stencil);
     void ApplySpanClear(Target& t);
     uint32_t Samples(uint32_t want);
-    uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
+    uint32_t HostSamples(uint32_t) const { return msaa_; }
 
     // shaders and pipelines
     Variant* EnsureVariant(Shader* s, const ShaderOptions& opt);
@@ -1630,11 +1637,13 @@ void VulkanBackend::LoadPipelineCache() {
     ci.pInitialData = data.empty() ? nullptr : data.data();
     if (vkCreatePipelineCache(device_, &ci, nullptr, &cache_) == VK_SUCCESS) {
         LOGR("pipeline cache pipelines_vulkan.bin: %.1f MB", data.size() / 1048576.0);
+        manifest::StartPrebuild(ShaderTarget::Spirv);
         return;
     }
     ci.initialDataSize = 0;
     ci.pInitialData = nullptr;
     if (vkCreatePipelineCache(device_, &ci, nullptr, &cache_) != VK_SUCCESS) cache_ = VK_NULL_HANDLE;
+    manifest::StartPrebuild(ShaderTarget::Spirv);
 }
 
 // written whole through a temporary file, so a crash mid write keeps the last one; on a build thread unless waited
@@ -2176,14 +2185,20 @@ bool VulkanBackend::MakeTargetImage(Target& t) {
     if (!CreateImage(d, t.img)) return false;
     t.read = d.format;
     t.read_view = t.img.view;
-    Transition(t.img, kCopyDest);
-    VkImageSubresourceRange all{t.img.aspect, 0, 1, 0, 1};
-    if (t.depth) {
-        VkClearDepthStencilValue far_plane{0, 0};
-        vkCmdClearDepthStencilImage(Cmd(), t.img.image, kCopyDest, &far_plane, 1, &all);
+    if (t.samples > 1) {
+        float black[4] = {};
+        ClearTarget(t, t.depth ? (kClearZ | kClearStencil) : kClearColors, black, 1.0f, 0, nullptr);
+        EndRendering();
     } else {
-        VkClearColorValue black{};
-        vkCmdClearColorImage(Cmd(), t.img.image, kCopyDest, &black, 1, &all);
+        Transition(t.img, kCopyDest);
+        VkImageSubresourceRange all{t.img.aspect, 0, 1, 0, 1};
+        if (t.depth) {
+            VkClearDepthStencilValue far_plane{0, 0};
+            vkCmdClearDepthStencilImage(Cmd(), t.img.image, kCopyDest, &far_plane, 1, &all);
+        } else {
+            VkClearColorValue black{};
+            vkCmdClearColorImage(Cmd(), t.img.image, kCopyDest, &black, 1, &all);
+        }
     }
     return true;
 }
@@ -2277,7 +2292,7 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
     for (uint32_t i = 0; i <= kColorSlots && rendering_; i++) {
         if (open_[i] == &t.img) open = int(i);
     }
-    if (open < 0 && !rect) {
+    if (open < 0 && !rect && t.samples == 1) {
         Transition(t.img, kCopyDest);
         VkImageSubresourceRange range{aspect, 0, 1, 0, 1};
         if (t.depth) {
@@ -2355,6 +2370,8 @@ Variant* VulkanBackend::FindVariant(Shader* s, const ShaderOptions& opt) {
     auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
+    v->manifest_recorded = true;
+    manifest::Record(s->stage, s->code, s->hash, opt);
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Spirv);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
     g_perf.shaders++;
@@ -3823,6 +3840,7 @@ void VulkanBackend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
+    if (prof::Enabled()) prof::OnPresent();
     // new pipelines reach the cache file within a minute, the game may quit without the renderer going
     if (pipelines_made_ != pipelines_saved_ && now - cache_saved_ > std::chrono::seconds(60)) SavePipelineCache(false);
     ApplySettings();

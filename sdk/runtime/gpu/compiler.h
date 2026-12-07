@@ -1,8 +1,10 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,8 +34,13 @@ void Post(std::function<void()> job, bool first = false);
 // when a draw last asked for a shader still building
 using Wanted = std::atomic<uint64_t>;
 void Want(Wanted& wanted);
+
+enum class ShaderPriority : int { Prebuild = 1, Later = 2, Normal = 3 };
 // a shader build, taken before plain jobs and before shaders drawn less recently; later ones wait for the rest
 void PostShader(std::function<void()> job, const Wanted& wanted, bool later);
+void PostShaderPriority(std::function<void()> job, const Wanted& wanted, ShaderPriority prio);
+
+bool HasActiveShaderWork();
 
 // fast 64 bit hash for the caches
 uint64_t Hash64(const void* data, size_t n, uint64_t seed = 0);

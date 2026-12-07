@@ -158,6 +158,11 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
     uint32_t cc = s.Reg(kRbColorControl);
     c.alpha_func = Bits(cc, 3, 1) ? Bits(cc, 0, 3) : 7;
     c.alpha_ref = s.RegF(kRbAlphaRef);
+    constexpr float kHalfAlphaLsb = 0.5f / 255.0f;
+    if (c.alpha_ref > 0.0f && c.alpha_ref <= 1.0f) {
+        if (c.alpha_func == 6 || c.alpha_func == 1) c.alpha_ref -= kHalfAlphaLsb;
+        else if (c.alpha_func == 3 || c.alpha_func == 4) c.alpha_ref += kHalfAlphaLsb;
+    }
     c.vpos_scale = 1 / scale;
     c.vtx_fmt = Bits(vte, 8, 3);
     // bits 0 to 5 enable the user planes, 16 turns clipping off

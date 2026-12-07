@@ -67,11 +67,19 @@ constexpr uint32_t kFpsTextY = 24u;
 constexpr uint32_t kFpsTextScale = 80u;
 constexpr uint32_t kFpsTextColor = 0xFFFFFFFFu;
 
+constexpr uint32_t kParticleCollectorVtableSlotVa = 0x82010EFCu;
+constexpr uint32_t kOrigParticleCollectorFn = 0x822E2B88u;
+constexpr uint32_t kParticleWorkerVtableSlotVa = 0x82010F0Cu;
+constexpr uint32_t kOrigParticleWorkerFn = 0x822E2BD0u;
+constexpr uint32_t kParticleWorkerBodyFn = 0x822E05C0u;
+constexpr uint32_t kParticleDoneCountVa = 0x82931280u;
+constexpr uint32_t kParticleBarrierEventVa = 0x82935CB8u;
+
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, app::kFpsCapRefresh, 0};
 constexpr const char* kFpsCapLabels[] = {"30 FPS",  "60 FPS",  "75 FPS",  "90 FPS",  "120 FPS",
                                          "144 FPS", "165 FPS", "240 FPS", "REFRESH", "UNLIMITED"};
 constexpr uint32_t kAaValues[] = {0, 1, 2, 3, 4};
-constexpr const char* kAaLabels[] = {"OFF", "FXAA (LOW)", "FXAA (HIGH)", "CAS SHARPEN", "FXAA + CAS"};
+constexpr const char* kAaLabels[] = {"OFF", "FXAA 2X", "FXAA 4X", "CAS SHARPEN", "FXAA + CAS"};
 constexpr uint32_t kMsaaValues[] = {0, 2, 4, 8};
 constexpr const char* kMsaaLabels[] = {"OFF", "2X", "4X", "8X"};
 constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
@@ -301,6 +309,35 @@ void OnFontDraw(PPCContext& __restrict ctx, uint8_t* base) {
         DrawNativeFps(ctx);
     }
     ppc_icall(ctx, base, kOrigFontDrawFn);
+}
+
+void OnParticleCollectorTask(PPCContext& __restrict ctx, uint8_t* base) {
+    if (auto ev = kernel::FromHandle(R32(kParticleBarrierEventVa))) {
+        std::lock_guard lock(kernel::DispatchLock());
+        ev->notification = false;
+    }
+    ppc_icall(ctx, base, kOrigParticleCollectorFn);
+}
+
+void OnParticleWorkerTask(PPCContext& __restrict ctx, uint8_t* /*base*/) {
+    const uint32_t task = uint32_t(ctx.r[3]);
+    if (!task || R32(task + 20u) == 1u) return;
+    const uint32_t arg = R32(task + 16u);
+    if (R32(arg + 156u) == 1u) {
+        kernel::CallGuest(ctx, kParticleWorkerBodyFn, {arg});
+    }
+    const uint32_t new_count = kernel::AtomicAdd32(kParticleDoneCountVa, 1);
+    const uint32_t total = R32(arg + 100u);
+    if (new_count == total) {
+        if (auto ev = kernel::FromHandle(R32(kParticleBarrierEventVa))) {
+            {
+                std::lock_guard lock(kernel::DispatchLock());
+                ev->notification = false;
+            }
+            kernel::SetEvent(*ev);
+        }
+    }
+    W32(task + 20u, 1u);
 }
 
 void OnRestoreDefaults(PPCContext& __restrict ctx, uint8_t* /*base*/) {
@@ -581,6 +618,15 @@ void PatchRecompMenu() {
         LOGR("t6: hooked native FontManager draw pass for in-game FPS counter");
     } else {
         LOGR("t6: font draw vtable mismatch, skipping native FPS counter hook");
+    }
+
+    if (R32(kParticleCollectorVtableSlotVa) == kOrigParticleCollectorFn &&
+        R32(kParticleWorkerVtableSlotVa) == kOrigParticleWorkerFn) {
+        W32(kParticleCollectorVtableSlotVa, dispatch::HostThunk(&OnParticleCollectorTask));
+        W32(kParticleWorkerVtableSlotVa, dispatch::HostThunk(&OnParticleWorkerTask));
+        LOGR("t6: patched particle barrier worker/collector vtables (PulseEvent race fix)");
+    } else {
+        LOGR("t6: particle barrier vtable mismatch, skipping PulseEvent race fix");
     }
 }
 

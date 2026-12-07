@@ -2,6 +2,8 @@
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/latency.h"
+#include "gpu/manifest.h"
+#include "gpu/prof.h"
 #include "gpu/shaders.h"
 #include "gpu/texturedumper.h"
 #include "gpu/xenos_format.h"
@@ -15,6 +17,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -50,6 +53,7 @@ struct Variant {
     Wanted wanted{0};  // when a draw last asked for this variant while building
     const Shader* source = nullptr;
     ShaderOptions opt;
+    bool manifest_recorded = false;
 };
 
 // the variants this renderer built for a shader
@@ -104,6 +108,7 @@ constexpr uint32_t kEdramTiles = 2048;
 constexpr uint32_t kTileRows = 16;  // samples per EDRAM tile column
 constexpr DXGI_FORMAT kSwapFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kNullRtv = kRtvCount + kFrames;  // a target slot between bound ones, written nowhere
+constexpr uint32_t kNullRtvMs = kNullRtv + 1;
 constexpr DXGI_FORMAT kNullRtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 enum : uint32_t {
@@ -521,8 +526,12 @@ float4 ps(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
     float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
+    if (opts.y != 0) {
+        c = img.Load(at, 0);
+    } else {
+        for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+        c /= opts.x;
+    }
 #else
     float4 c = img.Load(int3(at, 0));
 #endif
@@ -796,7 +805,7 @@ private:
     void FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const;
     ID3D12PipelineState* EnsureResolvePipeline(DXGI_FORMAT rtv, bool ms, bool filter = false);
     uint32_t Samples(uint32_t want);
-    uint32_t HostSamples(uint32_t title) const { return title > 1 ? msaa_ : title; }
+    uint32_t HostSamples(uint32_t) const { return msaa_; }
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b, ShaderStage stage, uint32_t slot);
@@ -1210,7 +1219,7 @@ void D3D12Backend::CreateHeaps() {
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
         for (uint32_t i = 0; i < kSamplerCount; i++) dev_->CreateSampler(&fill, {cpu.ptr + SIZE_T(i) * sampler_inc_});
     }
-    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kNullRtv + 1, false, rtv_heap_);
+    rtv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kNullRtvMs + 1, false, rtv_heap_);
     dsv_inc_ = make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kDsvCount, false, dsv_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true, ui_heap_);
     make(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kPsTextures + kFrames, false, copy_heap_);
@@ -1228,6 +1237,8 @@ void D3D12Backend::CreateHeaps() {
     null.Format = kNullRtvFormat;
     null.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     dev_->CreateRenderTargetView(nullptr, &null, Rtv(kNullRtv));
+    null.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+    dev_->CreateRenderTargetView(nullptr, &null, Rtv(kNullRtvMs));
 }
 
 // b0 to b3 as root constant buffers, then a texture table and a sampler table per stage
@@ -1384,6 +1395,7 @@ void D3D12Backend::LoadPipelineCache() {
     auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
     LOGR("D3D12: %zu pipelines made from the cache in %lld ms%s", count, static_cast<long long>(took.count()),
          stale ? ", driver changed" : "");
+    manifest::StartPrebuild(ShaderTarget::Dxil);
 }
 
 // flushed per pipeline, so an exit or a crash keeps every one before it
@@ -1767,16 +1779,27 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
     }
     if (last.variant->building.load(std::memory_order_acquire)) {
         Want(last.variant->wanted);
+        if (prof::Enabled()) {
+            prof::OnVariantMiss(reinterpret_cast<uintptr_t>(last.variant),
+                                s->stage == ShaderStage::Vertex ? 'V' : 'P', s->hash, false);
+        }
         return nullptr;
     }
     return last.variant->dxil.empty() ? nullptr : last.variant;
 }
 
 // on a build thread when async
-void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
+void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile, int64_t queued_ns) {
+    int64_t t0 = prof::Enabled() ? prof::NowNs() : 0;
     if (!CompileHlsl(hlsl, profile, v.dxil)) v.dxil.clear();
     v.key = Hash64(v.dxil.data(), v.dxil.size());
     v.building.store(false, std::memory_order_release);
+    if (t0 && v.source) {
+        int64_t t1 = prof::NowNs();
+        double qms = queued_ns ? double(t0 - queued_ns) / 1e6 : 0.0;
+        prof::OnVariantBuilt(v.source->stage == ShaderStage::Vertex ? 'V' : 'P', v.source->hash, qms,
+                             double(t1 - t0) / 1e6);
+    }
 }
 
 Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
@@ -1786,18 +1809,29 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     v = std::make_unique<Variant>();
     v->source = s;
     v->opt = opt;
+    v->manifest_recorded = true;
+    manifest::Record(s->stage, s->code, s->hash, opt);
+    int64_t tr0 = prof::Enabled() ? prof::NowNs() : 0;
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);
+    if (tr0) prof::OnTranslateMs(double(prof::NowNs() - tr0) / 1e6);
+    char stg = s->stage == ShaderStage::Vertex ? 'V' : 'P';
+    if (prof::DumpEnabled()) prof::DumpHlsl(stg, key, hlsl);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
     g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxil)) {
         v->key = Hash64(v->dxil.data(), v->dxil.size());
+        prof::OnVariantCreate(stg, s->hash, opt.alpha_test, true);
     } else if (Async()) {
+        prof::OnVariantCreate(stg, s->hash, opt.alpha_test, false);
         v->building = true;
         Want(v->wanted);
-        PostShader([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); },
-                   v->wanted, false);
+        int64_t qns = prof::Enabled() ? prof::NowNs() : 0;
+        PostShader(
+            [variant = v.get(), hlsl = std::move(hlsl), profile, qns] { BuildVariant(*variant, hlsl, profile, qns); },
+            v->wanted, false);
     } else {
-        BuildVariant(*v, hlsl, profile);
+        prof::OnVariantCreate(stg, s->hash, opt.alpha_test, false);
+        BuildVariant(*v, hlsl, profile, 0);
     }
     return v.get();
 }
@@ -1854,7 +1888,7 @@ void FillRasterizer(const PipelineKey& k, D3D12_RASTERIZER_DESC& d) {
         d.SlopeScaledDepthBias = -k.poly_offset[0];
     }
     d.DepthClipEnable = TRUE;
-    d.MultisampleEnable = Bits(m, 15, 1);
+    d.MultisampleEnable = Bits(m, 15, 1) || k.samples > 1;
 }
 
 void D3D12Backend::FillPipelineDesc(const PipelineKey& k, D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) const {
@@ -1900,16 +1934,26 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (Async()) {
         if (!building_.insert(key).second) return nullptr;
         g_perf.pipelines++;
-        Post([this, b]() mutable {
+        int64_t qns = prof::Enabled() ? prof::NowNs() : 0;
+        Post([this, b, qns]() mutable {
+            int64_t t0 = prof::Enabled() ? prof::NowNs() : 0;
             b.pso = MakePipeline(b);
-            std::lock_guard lock(built_lock_);
-            built_.push_back(std::move(b));
-            built_ready_.store(true, std::memory_order_release);
+            if (t0) {
+                int64_t t1 = prof::NowNs();
+                prof::OnPipelineBuild(qns ? double(t0 - qns) / 1e6 : 0.0, double(t1 - t0) / 1e6);
+            }
+            {
+                std::lock_guard bl(built_lock_);
+                built_.push_back(std::move(b));
+                built_ready_.store(true, std::memory_order_release);
+            }
         }, true);
         return nullptr;
     }
     g_perf.pipelines++;
+    int64_t t0 = prof::Enabled() ? prof::NowNs() : 0;
     b.pso = MakePipeline(b);
+    if (t0) prof::OnPipelineBuild(0.0, double(prof::NowNs() - t0) / 1e6);
     if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
     pipelines_[key] = b.pso;
     return b.pso.Get();
@@ -1930,6 +1974,7 @@ ComPtr<ID3D12PipelineState> D3D12Backend::MakePipeline(const BuiltPipeline& b) c
 
 // what the build threads made, kept and written to the cache on the render thread
 void D3D12Backend::TakeBuilt() {
+    int64_t t0 = prof::Enabled() ? prof::NowNs() : 0;
     std::lock_guard lock(built_lock_);
     built_ready_ = false;
     for (BuiltPipeline& b : built_) {
@@ -1941,6 +1986,7 @@ void D3D12Backend::TakeBuilt() {
         it->second = std::move(b.pso);
     }
     built_.clear();
+    if (t0) prof::OnTakeBuiltMs(double(prof::NowNs() - t0) / 1e6);
 }
 
 ID3D12PipelineState* D3D12Backend::EnsureResolvePipeline(DXGI_FORMAT rtv, bool ms, bool filter) {
@@ -2614,7 +2660,7 @@ bool D3D12Backend::BindTargets(const State& s, const ShaderInfo& ps, PipelineKey
         k.rt_formats[i] = t->fmt;
         while (count < i) {
             k.rt_formats[count] = kNullRtvFormat;
-            rtv[count++] = Rtv(kNullRtv);
+            rtv[count++] = Rtv(k.samples > 1 ? kNullRtvMs : kNullRtv);
         }
         rtv[count++] = Rtv(t->view);
     }
@@ -2675,6 +2721,11 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
     uint32_t cc = s.Reg(kRbColorControl);
     c.alpha_func = Bits(cc, 3, 1) ? Bits(cc, 0, 3) : 7;
     c.alpha_ref = s.RegF(kRbAlphaRef);
+    constexpr float kHalfAlphaLsb = 0.5f / 255.0f;
+    if (c.alpha_ref > 0.0f && c.alpha_ref <= 1.0f) {
+        if (c.alpha_func == 6 || c.alpha_func == 1) c.alpha_ref -= kHalfAlphaLsb;
+        else if (c.alpha_func == 3 || c.alpha_func == 4) c.alpha_ref += kHalfAlphaLsb;
+    }
     c.vpos_scale = 1 / b.scale;
     c.vtx_fmt = Bits(vte, 8, 3);
     // bits 0 to 5 enable the user planes, 16 turns clipping off
@@ -3263,7 +3314,11 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     Variant* vs = EnsureVariant(s.vs, vs_opt);
     // no pixel shader: a depth only draw
     Variant* ps = s.ps ? EnsureVariant(s.ps, ps_opt) : nullptr;
-    if (!vs || (s.ps && !ps) || (!vs->info.fetches.empty() && !a.streams)) return;
+    if (!vs || (s.ps && !ps)) {
+        prof::OnSkipShader();
+        return;
+    }
+    if (!vs->info.fetches.empty() && !a.streams) return;
     static const ShaderInfo kNoPixelShader;
     const ShaderInfo& ps_info = ps ? ps->info : kNoPixelShader;
     // the draw's vertices land in the chunk its vertex view covers
@@ -3310,8 +3365,20 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     // PA_SU_SC_MODE_CNTL multi_prim_ib_ena: strips restart at an all ones index
     if (strip && Bits(s.Reg(kPaSuScModeCntl), 21, 1)) k.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
     ID3D12PipelineState* pso = EnsurePipeline(k, *vs, ps);
-    if (!pso) return;
+    if (!pso) {
+        if (prof::Enabled()) {
+            prof::OnSkipPipeline();
+            prof::OnVariantMiss(reinterpret_cast<uintptr_t>(vs), 'V', s.vs->hash, true);
+            if (ps) prof::OnVariantMiss(reinterpret_cast<uintptr_t>(ps), 'P', s.ps->hash, true);
+        }
+        return;
+    }
     g_perf.draws++;
+    if (prof::Enabled()) {
+        prof::OnDraw();
+        prof::OnVariantVisible(reinterpret_cast<uintptr_t>(vs));
+        if (ps) prof::OnVariantVisible(reinterpret_cast<uintptr_t>(ps));
+    }
 
     DrawConstants c{};
     FillDrawConstants(s, bound, c);
@@ -3812,6 +3879,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         fps_start_ = now;
     }
     if (diag::Perf()) LogPerf();
+    if (prof::Enabled()) prof::OnPresent();
     if (float scale = app::RenderScale(guest_h_); scale != scale_) {
         Submit(true);
         DropTargets();

@@ -21,10 +21,12 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
+#include "gpu/prof.h"
 
 namespace gpu {
 
@@ -33,7 +35,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 // raise when the translator's output changes for the same microcode
-constexpr uint64_t kCacheVersion = 2;
+constexpr uint64_t kCacheVersion = 5;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // the second source hash, so a key collision is a miss
 // by ShaderTarget: 'DXIL', 'DXBC', 'SPRV'
 constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
@@ -70,7 +72,8 @@ struct Shaders {
 struct Job {
     std::function<void()> run;
     const Wanted* wanted = nullptr;  // a shader build's
-    bool later = false;
+    int priority = 0;
+    int64_t queued_ns = 0;
 };
 
 struct Pool {
@@ -78,6 +81,7 @@ struct Pool {
     std::condition_variable wake;
     std::deque<Job> first;
     std::deque<Job> jobs;
+    std::atomic<int> active_shaders{0};
     bool started = false;
 };
 
@@ -272,14 +276,14 @@ void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<ui
     if (s.file != INVALID_HANDLE_VALUE) Append(s.file, &s.data[at], sizeof(r) + r.size);
 }
 
-// shaders before plain jobs, motion variants after the other shaders, then the one a draw asked for last
+// normal shaders first, later shaders, prebuild shaders, then plain jobs
 std::pair<int, uint64_t> Rank(const Job& j) {
     if (!j.wanted) return {0, 0};
-    return {j.later ? 1 : 2, j.wanted->load(std::memory_order_relaxed)};
+    return {j.priority, j.wanted->load(std::memory_order_relaxed)};
 }
 
 // under p.lock
-std::function<void()> Take(Pool& p) {
+Job Take(Pool& p) {
     bool first = !p.first.empty();
     std::deque<Job>& from = first ? p.first : p.jobs;
     auto best = from.begin();
@@ -288,7 +292,7 @@ std::function<void()> Take(Pool& p) {
             if (Rank(*it) > Rank(*best)) best = it;
         }
     }
-    std::function<void()> job = std::move(best->run);
+    Job job = std::move(*best);
     from.erase(best);
     return job;
 }
@@ -300,17 +304,24 @@ void Run(bool pipelines_only) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     Pool& p = P();
     for (;;) {
-        std::function<void()> job;
+        Job job;
         {
             std::unique_lock lock(p.lock);
             p.wake.wait(lock, [&] { return !p.first.empty() || (!pipelines_only && !p.jobs.empty()); });
             job = Take(p);
         }
-        job();
+        if (prof::Enabled() && job.wanted && job.queued_ns) {
+            prof::OnCompileQueueWaitMs(double(prof::NowNs() - job.queued_ns) / 1e6);
+        }
+        bool live = job.wanted && job.priority >= int(ShaderPriority::Later);
+        if (live) p.active_shaders.fetch_add(1, std::memory_order_relaxed);
+        job.run();
+        if (live) p.active_shaders.fetch_sub(1, std::memory_order_relaxed);
     }
 }
 
 void Queue(Job job, bool first) {
+    if (prof::Enabled()) job.queued_ns = prof::NowNs();
     Pool& p = P();
     {
         std::lock_guard lock(p.lock);
@@ -318,8 +329,8 @@ void Queue(Job job, bool first) {
         else p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
-            // half the logical cores (min 2, max 12) at below-normal priority so gameplay stays smooth
-            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2, 2, 12);
+            int hw = int(std::thread::hardware_concurrency());
+            int n = std::clamp(hw <= 4 ? hw - 1 : hw / 2, 2, 12);
             for (int i = 0; i < n; i++) std::thread(Run, false).detach();
             std::thread(Run, true).detach();
             LOGR("shader build threads: %d, plus one for pipelines", n);
@@ -365,12 +376,55 @@ bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target)
     return true;
 }
 
+namespace {
+
+struct Building {
+    std::mutex lock;
+    std::condition_variable done;
+    std::unordered_set<uint64_t> keys;
+};
+Building& B() {
+    static Building* b = new Building;
+    return *b;
+}
+
+}  // namespace
+
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
-    if (FindHlsl(hlsl, profile, code, target)) return true;
+    if (FindHlsl(hlsl, profile, code, target)) {
+        prof::OnCompileCacheHit();
+        return true;
+    }
+    uint64_t key = KeyOf(hlsl, profile) ^ uint64_t(target);
+    Building& b = B();
+    bool waited_dup = false;
+    {
+        std::unique_lock lock(b.lock);
+        if (b.keys.count(key)) waited_dup = true;
+        b.done.wait(lock, [&] { return !b.keys.count(key); });
+        b.keys.insert(key);
+    }
+    struct Leave {
+        Building& b;
+        uint64_t key;
+        ~Leave() {
+            {
+                std::lock_guard lock(b.lock);
+                b.keys.erase(key);
+            }
+            b.done.notify_all();
+        }
+    } leave{b, key};
+    if (FindHlsl(hlsl, profile, code, target)) {
+        prof::OnCompileMs(0.0, waited_dup);
+        return true;
+    }
+    int64_t t0 = prof::Enabled() ? prof::NowNs() : 0;
     bool made = false;
     if (target == ShaderTarget::Dxbc) made = CompileFxc(hlsl, profile, code);
     if (target == ShaderTarget::Dxil) made = Compile(hlsl, profile, code);
     if (target == ShaderTarget::Spirv) made = CompileSpirv(hlsl, profile, code);
+    if (t0) prof::OnCompileMs(double(prof::NowNs() - t0) / 1e6, false);
     if (!made) return false;
     Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
@@ -384,7 +438,22 @@ void Want(Wanted& wanted) {
 }
 
 void PostShader(std::function<void()> job, const Wanted& wanted, bool later) {
-    Queue(Job{std::move(job), &wanted, later}, false);
+    PostShaderPriority(std::move(job), wanted, later ? ShaderPriority::Later : ShaderPriority::Normal);
+}
+
+void PostShaderPriority(std::function<void()> job, const Wanted& wanted, ShaderPriority prio) {
+    Queue(Job{std::move(job), &wanted, int(prio)}, false);
+}
+
+bool HasActiveShaderWork() {
+    Pool& p = P();
+    if (p.active_shaders.load(std::memory_order_relaxed) > 0) return true;
+    std::lock_guard lock(p.lock);
+    if (!p.first.empty()) return true;
+    for (const Job& j : p.jobs) {
+        if (j.wanted && j.priority >= int(ShaderPriority::Later)) return true;
+    }
+    return false;
 }
 
 }  // namespace gpu
