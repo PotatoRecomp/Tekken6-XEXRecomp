@@ -55,6 +55,7 @@ struct Variant {
     const Shader* source = nullptr;
     ShaderOptions opt;
     bool manifest_recorded = false;
+    bool direct = false;
 };
 
 // the variants this renderer built for a shader
@@ -1818,6 +1819,7 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     if (EmitDxbc(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxil, v->dxil)) {
         if (tr0) prof::OnTranslateMs(double(prof::NowNs() - tr0) / 1e6);
         v->key = Hash64(v->dxil.data(), v->dxil.size());
+        v->direct = true;
         prof::OnVariantCreate(stg, s->hash, opt.alpha_test, true);
         return v.get();
     }
@@ -1938,7 +1940,9 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (it != pipelines_.end()) return it->second.Get();
     BuiltPipeline b{k, {vs.dxil.data(), vs.dxil.size()}};
     if (ps) b.ps = {ps->dxil.data(), ps->dxil.size()};
-    if (Async()) {
+    static const bool force_async_pso = std::getenv("XEX_ASYNC_PSO") != nullptr;
+    bool async_pso = Async() && (force_async_pso || !vs.direct || (ps && !ps->direct));
+    if (async_pso) {
         if (!building_.insert(key).second) return nullptr;
         g_perf.pipelines++;
         int64_t qns = prof::Enabled() ? prof::NowNs() : 0;

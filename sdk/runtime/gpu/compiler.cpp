@@ -301,7 +301,7 @@ Job Take(Pool& p) {
 void Run(bool pipelines_only) {
     SetThreadDescription(GetCurrentThread(), pipelines_only ? L"pipeline build" : L"shader build");
     // the game's threads come first: builds only take what they leave
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(), pipelines_only ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
     Pool& p = P();
     for (;;) {
         Job job;
@@ -325,7 +325,7 @@ void Queue(Job job, bool first) {
     Pool& p = P();
     {
         std::lock_guard lock(p.lock);
-        if (first) p.first.push_front(std::move(job));
+        if (first) p.first.push_back(std::move(job));
         else p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;

@@ -20,6 +20,7 @@
 
 #include "app/app.h"
 #include "audio/xaudio2.h"
+#include "common/keys.h"
 #include "core/input.h"
 #include "gpu/backend.h"
 #include "gpu/manifest.h"
@@ -29,6 +30,12 @@ namespace t6::menu {
 namespace {
 
 std::atomic<bool> g_open{false};
+std::atomic<bool> g_kb_open{false};
+bool g_kb_return_to_main = false;
+std::atomic<bool> g_capture_active{false};
+std::atomic<int> g_capture_action{-1};
+std::atomic<bool> g_capture_alt{false};
+std::atomic<uint64_t> g_capture_done_ms{0};
 std::atomic<uint64_t> g_close_ms{0};
 std::atomic<bool> g_wait_release{false};
 bool g_fps_counter = false;
@@ -81,6 +88,17 @@ constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, 
 constexpr const char* kAudioOutputNames[] = {"AUTOMATIC", "2.0 STEREO", "5.1 SURROUND", "MONO"};
 constexpr uint32_t kDumpFormats[] = {0, 1};
 constexpr const char* kDumpFormatNames[] = {"PNG", "DDS"};
+constexpr uint32_t kLanguageValues[] = {0,
+                                        app::kEnglish,
+                                        app::kJapanese,
+                                        app::kFrench,
+                                        app::kGerman,
+                                        app::kSpanish,
+                                        app::kItalian,
+                                        app::kKorean,
+                                        app::kRussian};
+constexpr const char* kLanguageNames[] = {"AUTOMATIC", "ENGLISH", "JAPANESE", "FRENCH", "GERMAN",
+                                          "SPANISH",   "ITALIAN", "KOREAN",   "RUSSIAN"};
 
 int StepIndex(int index, int step, int count) {
     if (count <= 0) return 0;
@@ -184,6 +202,21 @@ int OptionRow(const char* label, const char* value, bool disabled = false) {
     ImGui::Dummy(ImVec2(box.row_w, box.row_h));
     ImGui::EndDisabled();
     return disabled ? 0 : step;
+}
+
+bool ActionRow(const char* label, const char* button_label) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    RowBox box = MeasureRow();
+    ImGui::PushID(label);
+    ImGui::SetCursorPos(ImVec2(box.row_x + style.ItemInnerSpacing.x, box.row_y));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    ImGui::SetCursorPos(ImVec2(box.row_x + box.row_w - box.block_w, box.row_y));
+    bool clicked = ImGui::Button(button_label, ImVec2(box.block_w, box.row_h));
+    ImGui::PopID();
+    ImGui::SetCursorPos(ImVec2(box.row_x, box.row_y));
+    ImGui::Dummy(ImVec2(box.row_w, box.row_h));
+    return clicked;
 }
 
 const char* OnOff(bool on) { return on ? "ON" : "OFF"; }
@@ -348,6 +381,27 @@ void DrawRows() {
         s.pause_on_focus_loss = !s.pause_on_focus_loss;
         SaveNow();
     }
+    {
+        int i = 0;
+        for (int k = 0; k < int(std::size(kLanguageValues)); k++) {
+            if (kLanguageValues[k] == s.language) {
+                i = k;
+                break;
+            }
+        }
+        bool pending_restart = app::ResolveLanguage(s.language) != app::BootLanguage();
+        std::string label = pending_restart ? std::string(kLanguageNames[i]) + " *" : std::string(kLanguageNames[i]);
+        if (int step = OptionRow("LANGUAGE", label.c_str())) {
+            i = StepIndex(i, step, int(std::size(kLanguageValues)));
+            s.language = kLanguageValues[i];
+            SaveNow();
+        }
+    }
+
+    Section("INPUT");
+    if (ActionRow("KEYBOARD SETUP", "CONFIGURE")) {
+        OpenKeyboard(true);
+    }
 
     Section("TEXTURES");
     if (OptionRow("TEXTURE REPLACEMENT", OnOff(s.custom_textures))) {
@@ -396,8 +450,11 @@ void DrawPanel() {
 
         ImGui::Separator();
         ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        const char* hint = g_display_held ? "Display changes apply when you press Apply"
-                                          : "B / Esc / F10 closes  |  Left/Right changes values";
+        bool lang_pending = app::ResolveLanguage(app::Get().language) != app::BootLanguage();
+        const char* hint = g_display_held
+                               ? "Display changes apply when you press Apply"
+                               : (lang_pending ? "* Language change takes effect after restarting the game"
+                                               : "B / Esc / F10 closes  |  Left/Right changes values");
         ImGui::TextUnformatted(hint);
         ImGui::PopStyleColor();
 
@@ -411,6 +468,147 @@ void DrawPanel() {
         ImGui::BeginDisabled(!g_display_held);
         if (ImGui::Button("Apply", ImVec2(bw, 0))) ApplyDisplayPending();
         ImGui::EndDisabled();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(int(std::size(kPanelColors)));
+}
+
+void DrawKeyboardPanel() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(em * 46.0f, vp->Size.x * 0.92f),
+                                    std::min(em * 34.0f, vp->Size.y * 0.90f)),
+                             ImGuiCond_Always);
+    for (const auto& [col, color] : kPanelColors) ImGui::PushStyleColor(col, color);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.5f, em * 1.1f));
+    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
+    if (ImGui::Begin("##kb_setup", nullptr, kFlags)) {
+        const char* title = "KEYBOARD SETUP";
+        float title_pad = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(title).x) * 0.5f;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(title_pad, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
+        ImGui::TextUnformatted(title);
+        ImGui::PopStyleColor();
+
+        ImGui::Spacing();
+        float avail_w = ImGui::GetContentRegionAvail().x;
+        float key_w = avail_w * 0.27f;
+        float act_w = avail_w * 0.42f;
+        float alt_w = avail_w * 0.27f;
+
+        ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
+        float c0 = ImGui::GetCursorPosX();
+        ImGui::SetCursorPosX(c0 + (key_w - ImGui::CalcTextSize("KEY").x) * 0.5f);
+        ImGui::TextUnformatted("KEY");
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(c0 + key_w + avail_w * 0.02f + (act_w - ImGui::CalcTextSize("ACTION").x) * 0.5f);
+        ImGui::TextUnformatted("ACTION");
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(c0 + key_w + act_w + avail_w * 0.04f + (alt_w - ImGui::CalcTextSize("ALT KEY").x) * 0.5f);
+        ImGui::TextUnformatted("ALT KEY");
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+
+        float footer = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() + em * 0.8f;
+        ImGui::BeginChild("##kb_rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+        float inner_w = ImGui::GetContentRegionAvail().x;
+        float col_key = inner_w * 0.27f;
+        float col_act = inner_w * 0.42f;
+        float col_alt = inner_w - col_key - col_act - ImGui::GetStyle().ItemSpacing.x * 2.0f;
+        float row_h = ImGui::GetFrameHeight() + 4.0f;
+
+        bool capturing = g_capture_active.load(std::memory_order_relaxed);
+        int cap_act = g_capture_action.load(std::memory_order_relaxed);
+        bool cap_alt = g_capture_alt.load(std::memory_order_relaxed);
+
+        for (size_t i = 0; i < t6::keys::kActionCount; i++) {
+            auto act = t6::keys::Action(i);
+            const auto& info = t6::keys::Info(act);
+            ImGui::PushID(int(i));
+
+            auto draw_slot = [&](bool is_alt, float w) {
+                bool active = capturing && cap_act == int(i) && cap_alt == is_alt;
+                int vk = is_alt ? t6::keys::Alt(act) : t6::keys::Primary(act);
+                const char* text = active ? "PRESS KEY..." : t6::keys::VkName(vk);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, kHighlight);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kHeading);
+                } else if (vk == 0) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, kFrame);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Button, kButton);
+                    ImGui::PushStyleColor(ImGuiCol_Text, kText);
+                }
+                char bid[32];
+                std::snprintf(bid, sizeof(bid), "%s##%c", text, is_alt ? 'a' : 'p');
+                if (ImGui::Button(bid, ImVec2(w, row_h)) &&
+                    GetTickCount64() - g_capture_done_ms.load(std::memory_order_relaxed) >= 180) {
+                    g_capture_action.store(int(i), std::memory_order_relaxed);
+                    g_capture_alt.store(is_alt, std::memory_order_relaxed);
+                    g_capture_active.store(true, std::memory_order_release);
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                    g_capture_active.store(false, std::memory_order_release);
+                    if (is_alt) t6::keys::SetAlt(act, 0);
+                    else t6::keys::SetPrimary(act, 0);
+                    app::Save();
+                }
+                ImGui::PopStyleColor(2);
+            };
+
+            draw_slot(false, col_key);
+            ImGui::SameLine();
+
+            ImVec2 p0 = ImGui::GetCursorScreenPos();
+            ImVec2 p1(p0.x + col_act, p0.y + row_h);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p0, p1, IM_COL32(28, 22, 24, 240));
+            dl->AddRect(p0, p1, IM_COL32(190, 180, 175, 160), 0.0f, 0, 1.0f);
+            ImVec2 tsz = ImGui::CalcTextSize(info.label);
+            dl->AddText(ImVec2(p0.x + (col_act - tsz.x) * 0.5f, p0.y + (row_h - tsz.y) * 0.5f),
+                        ImGui::ColorConvertFloat4ToU32(kText), info.label);
+            ImGui::Dummy(ImVec2(col_act, row_h));
+            ImGui::SameLine();
+
+            draw_slot(true, col_alt);
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+
+        ImGui::Separator();
+        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+        const char* hint = capturing ? "Press any key to bind  |  Del clears  |  Esc cancels"
+                                     : "Click / Enter to rebind  |  Right-Click clears  |  Esc closes";
+        ImGui::TextUnformatted(hint);
+        ImGui::PopStyleColor();
+
+        float bw = em * 7.5f;
+        float buttons_pad = ImGui::GetContentRegionAvail().x - bw * 2.0f - ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(buttons_pad, 0.0f));
+        if (ImGui::Button("Back", ImVec2(bw, 0))) {
+            g_capture_active.store(false, std::memory_order_release);
+            g_kb_open.store(false, std::memory_order_relaxed);
+            if (g_kb_return_to_main) {
+                g_kb_return_to_main = false;
+                g_open.store(true, std::memory_order_relaxed);
+            } else {
+                g_close_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                g_wait_release.store(true, std::memory_order_relaxed);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Defaults", ImVec2(bw, 0))) {
+            g_capture_active.store(false, std::memory_order_release);
+            t6::keys::ResetDefaults();
+            app::Save();
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(4);
@@ -487,10 +685,20 @@ void RestoreDefaults() {
     app::Save();
 }
 
-bool Open() { return g_open.load(std::memory_order_relaxed); }
+bool Open() { return g_open.load(std::memory_order_relaxed) || g_kb_open.load(std::memory_order_relaxed); }
 
 void SetOpen(bool open) {
-    bool prev = g_open.exchange(open, std::memory_order_relaxed);
+    bool prev = Open();
+    if (!open) {
+        g_capture_active.store(false, std::memory_order_release);
+        g_kb_open.store(false, std::memory_order_relaxed);
+        g_kb_return_to_main = false;
+        g_open.store(false, std::memory_order_relaxed);
+    } else {
+        g_kb_open.store(false, std::memory_order_relaxed);
+        g_kb_return_to_main = false;
+        g_open.store(true, std::memory_order_relaxed);
+    }
     if (prev && !open) {
         g_close_ms.store(GetTickCount64(), std::memory_order_relaxed);
         g_wait_release.store(true, std::memory_order_relaxed);
@@ -498,6 +706,35 @@ void SetOpen(bool open) {
 }
 
 void Toggle() { SetOpen(!Open()); }
+
+void OpenKeyboard(bool return_to_main) {
+    g_capture_active.store(false, std::memory_order_release);
+    g_capture_done_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    g_kb_return_to_main = return_to_main;
+    g_open.store(false, std::memory_order_relaxed);
+    g_kb_open.store(true, std::memory_order_relaxed);
+}
+
+bool CapturingKey() { return g_capture_active.load(std::memory_order_acquire); }
+
+bool OnKeyDown(uintptr_t wp, intptr_t lp) {
+    if (!g_capture_active.load(std::memory_order_acquire)) return false;
+    int vk = t6::keys::ResolveMessageVk(wp, lp);
+    if (vk == VK_F10 || vk == VK_F3) return true;
+    int act_idx = g_capture_action.load(std::memory_order_relaxed);
+    bool is_alt = g_capture_alt.load(std::memory_order_relaxed);
+    g_capture_done_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    g_capture_active.store(false, std::memory_order_release);
+    if (vk == VK_ESCAPE) return true;
+    if (act_idx >= 0 && act_idx < int(t6::keys::kActionCount)) {
+        auto act = t6::keys::Action(act_idx);
+        int new_vk = (vk == VK_DELETE) ? 0 : vk;
+        if (is_alt) t6::keys::SetAlt(act, new_vk);
+        else t6::keys::SetPrimary(act, new_vk);
+        app::Save();
+    }
+    return true;
+}
 
 bool SuppressPad(const input::Pad& pad) {
     if (Open()) return true;
@@ -544,13 +781,20 @@ void DrawUi(double fps) {
         ImGui::PopStyleColor(3);
     }
     if (open) {
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
-            Toggle();
-            g_display_held = false;
-            was_open = false;
+        if (!CapturingKey() && ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+            if (g_kb_open.load(std::memory_order_relaxed) && g_kb_return_to_main) {
+                g_kb_open.store(false, std::memory_order_relaxed);
+                g_kb_return_to_main = false;
+                g_open.store(true, std::memory_order_relaxed);
+            } else {
+                SetOpen(false);
+                g_display_held = false;
+                was_open = false;
+            }
             return;
         }
-        DrawPanel();
+        if (g_kb_open.load(std::memory_order_relaxed)) DrawKeyboardPanel();
+        else DrawPanel();
     }
 }
 

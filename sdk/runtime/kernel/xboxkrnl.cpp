@@ -5,6 +5,7 @@
 #include <set>
 #include <thread>
 
+#include "app/app.h"
 #include "gpu/prof.h"
 #include "kernel/exports.h"
 
@@ -175,6 +176,13 @@ KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
     uint16_t category = uint16_t(a[0]);
     uint16_t setting = uint16_t(a[1]);
     uint32_t size = a[3] & 0xFFFF;
+    constexpr uint16_t kUserCategory = 3;
+    constexpr uint16_t kUserLanguage = 9;
+    if (category == kUserCategory && setting == kUserLanguage && size >= 4) {
+        if (a[2]) W32(a[2], app::BootLanguage());
+        if (a[4]) W16(a[4], 4);
+        return kSuccess;
+    }
     static std::mutex lock;
     static std::set<uint32_t> seen;
     {

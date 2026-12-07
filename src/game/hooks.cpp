@@ -16,7 +16,9 @@
 
 #include "app/app.h"
 #include "audio/xaudio2.h"
+#include "common/keys.h"
 #include "common/menu.h"
+#include "core/input.h"
 #include "core/log.h"
 #include "cpu/dispatch.h"
 #include "gpu/backend.h"
@@ -40,18 +42,23 @@ constexpr uint32_t kRowStride = 0x28u;
 constexpr uint32_t kNodeMain = 2u;
 constexpr uint32_t kNodeOptions = 40u;
 constexpr uint32_t kNodeGameOption = 41u;
+constexpr uint32_t kNodeDemoSkip = 67u;
+constexpr uint32_t kNodeGameDefault = 70u;
 constexpr uint32_t kNodeSystem = 123u;
 constexpr uint32_t kNodeRecomp = 124u;
 constexpr uint32_t kNodeDefault = 125u;
 constexpr uint32_t kNodeMotionBlur = 126u;
 constexpr uint32_t kNodeOrigDefault = 133u;
+constexpr uint32_t kNodeKeyboardDefault = 136u;
 
 constexpr uint32_t kVtableBase = 0x82089924u;
 constexpr uint32_t kVtableConcrete = 0x8208A3BCu;
 constexpr uint32_t kNode125ActivateSlot = 1548u;
+constexpr uint32_t kNode136ActivateSlot = 1556u;
 constexpr uint32_t kDefaultActivateFn = 0x82437350u;
 
 constexpr uint32_t kPlayMenuSfxFn = 0x8235CE40u;
+constexpr uint32_t kSfxCancel = 2331u;
 constexpr uint32_t kSfxConfirm = 2332u;
 
 constexpr uint32_t kFontMgrPtrVa = 0x8296C694u;
@@ -87,6 +94,17 @@ constexpr const char* kAnisoLabels[] = {"DEFAULT", "2X", "4X", "8X", "16X"};
 constexpr uint32_t kAudioOutputs[] = {audio::kOutputAuto, audio::kOutputStereo, audio::kOutputSurround,
                                       audio::kOutputMono};
 constexpr const char* kAudioLabels[] = {"AUTOMATIC", "2.0 STEREO", "5.1 SURROUND", "MONO"};
+constexpr uint32_t kLanguageValues[] = {0,
+                                        app::kEnglish,
+                                        app::kJapanese,
+                                        app::kFrench,
+                                        app::kGerman,
+                                        app::kSpanish,
+                                        app::kItalian,
+                                        app::kKorean,
+                                        app::kRussian};
+constexpr const char* kLanguageLabels[] = {"AUTOMATIC", "ENGLISH", "JAPANESE", "FRENCH", "GERMAN",
+                                           "SPANISH",   "ITALIAN", "KOREAN",   "RUSSIAN"};
 
 enum SelectorKind : size_t {
     kSelDisplayMode = 0,
@@ -102,7 +120,19 @@ enum SelectorKind : size_t {
     kSelAniso,
     kSelAudioOutput,
     kSelCustomTextures,
+    kSelLanguage,
     kSelCount,
+};
+
+constexpr t6::keys::Action kBasicActions[] = {
+    t6::keys::kUp,    t6::keys::kDown,  t6::keys::kLeft, t6::keys::kRight, t6::keys::kLp,
+    t6::keys::kRp,    t6::keys::kLk,    t6::keys::kRk,   t6::keys::kLb,    t6::keys::kRb,
+    t6::keys::kLt,    t6::keys::kRt,    t6::keys::kStart, t6::keys::kBack,
+};
+constexpr t6::keys::Action kComboActions[] = {
+    t6::keys::kLpRp,   t6::keys::kLkRk,   t6::keys::kLpLk,   t6::keys::kRpRk,
+    t6::keys::kLpRk,   t6::keys::kRpLk,   t6::keys::kLpRpLk, t6::keys::kLpRpRk,
+    t6::keys::kLpLkRk, t6::keys::kRpLkRk, t6::keys::kAll4,
 };
 
 bool g_image_verified = false;
@@ -111,10 +141,29 @@ uint32_t g_nodes_va = 0;
 uint32_t g_strings_va = 0;
 std::atomic<int> g_fps_rounded{0};
 uint32_t g_fps_str_va = 0;
+uint32_t g_kb_hint_va = 0;
 
 uint32_t g_sel_node_id[kSelCount] = {};
 uint32_t g_sel_count[kSelCount] = {};
 uint32_t g_sel_last[kSelCount] = {};
+
+uint32_t g_kb_menu_id = 0;
+uint32_t g_kb_basic_id = 0;
+uint32_t g_kb_combo_id = 0;
+uint32_t g_kb_row_id[t6::keys::kActionCount] = {};
+uint32_t g_kb_choice_va[t6::keys::kActionCount][2] = {};
+uint32_t g_kb_last_rev = 0;
+
+std::atomic<bool> g_kb_capture{false};
+std::atomic<int> g_kb_capture_act{-1};
+std::atomic<bool> g_kb_capture_alt{false};
+std::atomic<uint64_t> g_kb_capture_start_ms{0};
+std::atomic<uint64_t> g_kb_capture_done_ms{0};
+std::atomic<bool> g_kb_wait_release{false};
+std::atomic<uint64_t> g_kb_sub_entered_ms{0};
+std::atomic<bool> g_kb_in_sub{false};
+std::atomic<uint32_t> g_pending_sfx{0};
+std::atomic<bool> g_prev_raw_a{false};
 
 std::vector<app::Mode> g_modes;
 std::vector<app::Renderer> g_renderers;
@@ -126,9 +175,10 @@ constexpr uint64_t kDisplayApplyDelayMs = 450;
 uint32_t g_str_pool_cur = 0;
 uint32_t g_str_pool_end = 0;
 
-uint32_t AllocGuestString(const char* s) {
-    uint32_t len = uint32_t(std::strlen(s)) + 1u;
-    uint32_t aligned = (len + 3u) & ~3u;
+uint8_t R8(uint32_t va) { return kernel::g_base[va]; }
+
+uint32_t AllocGuestBuffer(uint32_t bytes) {
+    uint32_t aligned = (bytes + 3u) & ~3u;
     if (!g_str_pool_cur || g_str_pool_cur + aligned > g_str_pool_end) {
         constexpr uint32_t kChunk = 8192u;
         g_str_pool_cur = mem::AllocSystem(kChunk, 16);
@@ -136,13 +186,74 @@ uint32_t AllocGuestString(const char* s) {
         g_str_pool_end = g_str_pool_cur + kChunk;
     }
     uint32_t va = g_str_pool_cur;
-    std::memcpy(kernel::g_base + va, s, len);
+    std::memset(kernel::g_base + va, 0, aligned);
     g_str_pool_cur += aligned;
+    return va;
+}
+
+uint32_t AllocGuestString(const char* s) {
+    uint32_t len = uint32_t(std::strlen(s)) + 1u;
+    uint32_t va = AllocGuestBuffer(len);
+    if (!va) return 0;
+    std::memcpy(kernel::g_base + va, s, len);
     return va;
 }
 
 uint32_t NodeVa(uint32_t base, uint32_t id) { return base + id * kNodeStride; }
 uint32_t RowVa(uint32_t base, uint32_t id) { return base + id * kRowStride; }
+
+void WriteKbChoiceText(t6::keys::Action act, bool is_alt, const char* text) {
+    uint32_t va = g_kb_choice_va[size_t(act)][is_alt ? 1 : 0];
+    if (!va) return;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%s", text);
+    std::memcpy(kernel::g_base + va, buf, sizeof(buf));
+}
+
+void RefreshKbRow(t6::keys::Action act) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "KEY: %s", t6::keys::VkName(t6::keys::Primary(act)));
+    WriteKbChoiceText(act, false, buf);
+    std::snprintf(buf, sizeof(buf), "ALT: %s", t6::keys::VkName(t6::keys::Alt(act)));
+    WriteKbChoiceText(act, true, buf);
+}
+
+void RefreshAllKbRows() {
+    for (size_t i = 0; i < t6::keys::kActionCount; i++) RefreshKbRow(t6::keys::Action(i));
+    g_kb_last_rev = t6::keys::Revision();
+}
+
+bool ActiveNativeKbAction(t6::keys::Action& out_act, bool& out_alt, uint32_t* out_idx = nullptr) {
+    if (!g_expanded || !g_nodes_va || !g_kb_menu_id || !g_kb_basic_id || !g_kb_combo_id) return false;
+    if (R8(NodeVa(g_nodes_va, kNodeOptions) + 0x58) != 1u ||
+        R8(NodeVa(g_nodes_va, g_kb_menu_id) + 0x58) != 1u) {
+        return false;
+    }
+    uint32_t idx = 0;
+    if (R8(NodeVa(g_nodes_va, g_kb_basic_id) + 0x58) == 1u) {
+        idx = R32(NodeVa(g_nodes_va, g_kb_basic_id) + 0x50);
+        if (idx >= std::size(kBasicActions)) return false;
+        out_act = kBasicActions[idx];
+    } else if (R8(NodeVa(g_nodes_va, g_kb_combo_id) + 0x58) == 1u) {
+        idx = R32(NodeVa(g_nodes_va, g_kb_combo_id) + 0x50);
+        if (idx >= std::size(kComboActions)) return false;
+        out_act = kComboActions[idx];
+    } else {
+        return false;
+    }
+    if (out_idx) *out_idx = idx;
+    out_alt = (R32(NodeVa(g_nodes_va, g_kb_row_id[size_t(out_act)]) + 0x50) == 1u);
+    return true;
+}
+
+void StartNativeCapture(t6::keys::Action act, bool is_alt) {
+    g_kb_capture_act.store(int(act), std::memory_order_relaxed);
+    g_kb_capture_alt.store(is_alt, std::memory_order_relaxed);
+    g_kb_capture_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    WriteKbChoiceText(act, is_alt, is_alt ? "PRESS ALT..." : "PRESS KEY...");
+    g_kb_capture.store(true, std::memory_order_release);
+    g_pending_sfx.store(kSfxConfirm, std::memory_order_release);
+}
 
 template <size_t N>
 uint32_t NearestTableIndex(const uint32_t (&table)[N], uint32_t value) {
@@ -199,6 +310,11 @@ uint32_t SettingsToIndex(SelectorKind kind) {
             return NearestTableIndex(kAudioOutputs, s.audio_output);
         case kSelCustomTextures:
             return s.custom_textures ? 1u : 0u;
+        case kSelLanguage:
+            for (size_t i = 0; i < std::size(kLanguageValues); i++) {
+                if (kLanguageValues[i] == s.language) return uint32_t(i);
+            }
+            return 0u;
         default:
             return 0;
     }
@@ -270,43 +386,84 @@ void ApplyIndexToSettings(SelectorKind kind, uint32_t idx) {
             s.custom_textures = (idx != 0);
             app::Save();
             break;
+        case kSelLanguage:
+            if (idx < std::size(kLanguageValues)) s.language = kLanguageValues[idx];
+            app::Save();
+            break;
         default:
             break;
     }
 }
 
-void DrawNativeFps(PPCContext& __restrict ctx) {
-    if (!*t6::menu::FpsCounterFlag()) return;
-
+void DrawNativeText(PPCContext& __restrict ctx, uint32_t x, uint32_t y, uint32_t scale, uint32_t color,
+                    uint32_t& str_va, uint32_t cap, const char* text, uint32_t pref = 1u) {
     const uint32_t font_mgr = R32(kFontMgrPtrVa);
     if (!font_mgr || !R32(kFontIconMgrPtrVa)) return;
 
-    const uint32_t pref = 1u;
-    const uint32_t font_id = uint32_t(kernel::CallGuest(ctx, kGetFontIdFn, &pref, 1)) & 0xFFu;
+    uint32_t font_pref = pref;
+    uint32_t font_id = uint32_t(kernel::CallGuest(ctx, kGetFontIdFn, &font_pref, 1)) & 0xFFu;
+    if ((font_id >= 6u || R32(font_mgr + 16u + font_id * 256u) == 0u) && font_pref != 1u) {
+        font_pref = 1u;
+        font_id = uint32_t(kernel::CallGuest(ctx, kGetFontIdFn, &font_pref, 1)) & 0xFFu;
+    }
     if (font_id >= 6u || R32(font_mgr + 16u + font_id * 256u) == 0u) return;
 
-    if (!g_fps_str_va) {
-        g_fps_str_va = mem::AllocSystem(32u, 16u);
-        if (!g_fps_str_va) return;
+    if (!str_va) {
+        str_va = mem::AllocSystem(cap, 16u);
+        if (!str_va) return;
     }
 
-    const int fps = std::max(0, g_fps_rounded.load(std::memory_order_relaxed));
-    char buf[32];
-    const int n = std::snprintf(buf, sizeof(buf), "FPS %d", fps);
-    if (n <= 0) return;
-    std::memcpy(kernel::g_base + g_fps_str_va, buf, size_t(n) + 1u);
+    size_t len = std::min(std::strlen(text), size_t(cap - 1u));
+    std::memcpy(kernel::g_base + str_va, text, len);
+    kernel::g_base[str_va + len] = 0;
 
-    const uint32_t setup_args[7] = {1u, kFmtFontSetupVa, font_id, 0u, kFpsTextColor, kFpsTextScale, 0u};
+    const uint32_t setup_args[7] = {1u, kFmtFontSetupVa, font_id, 0u, color, scale, 0u};
     kernel::CallGuest(ctx, kFontPrintfFn, setup_args, 7);
 
-    const uint32_t text_args[6] = {1u, kFmtFontDrawVa, kFpsTextX, kFpsTextY, kFpsTextColor, g_fps_str_va};
+    const uint32_t text_args[6] = {1u, kFmtFontDrawVa, x, y, color, str_va};
     kernel::CallGuest(ctx, kFontPrintfFn, text_args, 6);
+}
+
+void DrawNativeFps(PPCContext& __restrict ctx) {
+    if (!*t6::menu::FpsCounterFlag()) return;
+    const int fps = std::max(0, g_fps_rounded.load(std::memory_order_relaxed));
+    char buf[32];
+    if (std::snprintf(buf, sizeof(buf), "FPS %d", fps) <= 0) return;
+    DrawNativeText(ctx, kFpsTextX, kFpsTextY, kFpsTextScale, kFpsTextColor, g_fps_str_va, 32u, buf);
 }
 
 void OnFontDraw(PPCContext& __restrict ctx, uint8_t* base) {
     const uint32_t node_va = uint32_t(ctx.r[3]);
     if (node_va && R32(node_va + 84u) == 1u) {
+        if (uint32_t sfx = g_pending_sfx.exchange(0u, std::memory_order_acq_rel)) {
+            const uint32_t args[3] = {sfx, 0u, 0u};
+            kernel::CallGuest(ctx, kPlayMenuSfxFn, args, 3);
+        }
         DrawNativeFps(ctx);
+        constexpr uint32_t kCaptionX = 194u;
+        constexpr uint32_t kCaptionBaseY = 140u;
+        constexpr uint32_t kCaptionRowStep = 31u;
+        constexpr uint32_t kCaptionScale = 90u;
+
+        t6::keys::Action kb_act{};
+        bool kb_alt = false;
+        uint32_t kb_idx = 0;
+        if (g_kb_in_sub.load(std::memory_order_relaxed) && !t6::menu::Open() &&
+            ActiveNativeKbAction(kb_act, kb_alt, &kb_idx)) {
+            const bool cap = g_kb_capture.load(std::memory_order_relaxed);
+            const char* hint = cap ? "Press any key to bind. Press Del to clear or Esc to cancel."
+                                   : "Left/Right: Select Key or Alt. Press Enter/A to rebind or Del to clear.";
+            DrawNativeText(ctx, kCaptionX, kCaptionBaseY + kb_idx * kCaptionRowStep, kCaptionScale, kFpsTextColor,
+                           g_kb_hint_va, 96u, hint, 0u);
+        } else if (g_expanded && g_nodes_va && !t6::menu::Open() &&
+                   R8(NodeVa(g_nodes_va, kNodeGameOption) + 0x58) == 1u &&
+                   R32(NodeVa(g_nodes_va, kNodeGameOption) + 0x50) == 6u) {
+            const bool restart_needed = app::ResolveLanguage(app::Get().language) != app::BootLanguage();
+            const char* cap_text = restart_needed ? "Language changed. Restart the game to apply changes."
+                                                  : "Select display language. Restart the game to apply changes.";
+            DrawNativeText(ctx, kCaptionX, kCaptionBaseY + 6u * kCaptionRowStep, kCaptionScale, kFpsTextColor,
+                           g_kb_hint_va, 96u, cap_text, 0u);
+        }
     }
     ppc_icall(ctx, base, kOrigFontDrawFn);
 }
@@ -338,6 +495,23 @@ void OnParticleWorkerTask(PPCContext& __restrict ctx, uint8_t* /*base*/) {
         }
     }
     W32(task + 20u, 1u);
+}
+
+void OnResetKeyboardDefaults(PPCContext& __restrict ctx, uint8_t* /*base*/) {
+    const uint32_t state_va = uint32_t(ctx.r[4]);
+    const uint32_t st = R32(state_va);
+
+    if (st == 1u) {
+        const uint32_t args[3] = {kSfxConfirm, 0u, 0u};
+        kernel::CallGuest(ctx, kPlayMenuSfxFn, args, 3);
+        g_kb_capture.store(false, std::memory_order_release);
+        t6::keys::ResetDefaults();
+        app::Save();
+        RefreshAllKbRows();
+    }
+
+    W32(state_va, 0x80000002u);
+    ctx.r[3] = 2;
 }
 
 void OnRestoreDefaults(PPCContext& __restrict ctx, uint8_t* /*base*/) {
@@ -419,8 +593,11 @@ void BuildExpandedMenu() {
     const uint32_t str_disp_cap = R32(RowVa(kOrigStringsBase, 129u) + 0x10);
     const uint32_t str_empty_cap = AllocGuestString("99999");
     const uint32_t str_recomp = AllocGuestString("RECOMP SETTINGS");
+    const uint32_t str_keyboard = AllocGuestString("KEYBOARD SETUP");
+    const uint32_t str_kb_basic = AllocGuestString("BASIC CONTROLS");
+    const uint32_t str_kb_combo = AllocGuestString("COMBO SHORTCUTS");
 
-    if (!str_empty_cap || !str_recomp) return;
+    if (!str_empty_cap || !str_recomp || !str_keyboard || !str_kb_basic || !str_kb_combo) return;
 
     std::vector<SelectorSpec> specs;
     specs.reserve(kSelCount);
@@ -472,8 +649,13 @@ void BuildExpandedMenu() {
     }
     specs.push_back({kSelCustomTextures, "CUSTOM TEXTURES", 0, {"OFF", "ON"}});
 
-    uint32_t extra = 0;
+    SelectorSpec lang_spec{
+        kSelLanguage, "LANGUAGE", 0, {std::begin(kLanguageLabels), std::end(kLanguageLabels)}};
+
+    uint32_t extra = 0u;
     for (const auto& sp : specs) extra += 1u + uint32_t(sp.choices.size());
+    extra += 1u + uint32_t(lang_spec.choices.size());
+    extra += 3u + uint32_t(t6::keys::kActionCount) * 3u;
     const uint32_t total_nodes = kOrigNodeCount + extra;
 
     const uint32_t new_nodes_va = mem::AllocSystem(total_nodes * kNodeStride, 16);
@@ -494,7 +676,21 @@ void BuildExpandedMenu() {
     W32(n_mb + 0x14, 0u);
 
     const uint32_t first_sel_id = kOrigNodeCount;
-    W32(n_opt + 0x08, 5u);
+    uint32_t next_id = first_sel_id;
+    std::vector<uint32_t> sel_ids(specs.size());
+    for (size_t i = 0; i < specs.size(); i++) {
+        sel_ids[i] = next_id;
+        next_id += 1u + uint32_t(specs[i].choices.size());
+    }
+    const uint32_t lang_sid = next_id;
+    next_id += 1u + uint32_t(lang_spec.choices.size());
+    const uint32_t kb_menu_id = next_id++;
+    const uint32_t kb_basic_id = next_id++;
+    const uint32_t kb_combo_id = next_id++;
+    const uint32_t kb_basic_first = next_id;
+    const uint32_t kb_combo_first = kb_basic_first + uint32_t(std::size(kBasicActions)) * 3u;
+
+    W32(n_opt + 0x08, 6u);
     W32(n_sys + 0x18, kNodeRecomp);
 
     InitNode(new_nodes_va, kNodeRecomp,
@@ -503,23 +699,106 @@ void BuildExpandedMenu() {
              2u,
              first_sel_id,
              kNodeSystem,
-             0u,
+             kb_menu_id,
              1u, 1u, 1u,
              3u);
     WriteStringRow(new_strings_va, kNodeRecomp, str_recomp, str_neg1, str_opt_caption, str_warn_excel, str_neg1);
 
-    uint32_t next_id = first_sel_id;
-    std::vector<uint32_t> sel_ids(specs.size());
-    for (size_t i = 0; i < specs.size(); i++) {
-        sel_ids[i] = next_id;
-        next_id += 1u + uint32_t(specs[i].choices.size());
-    }
+    InitNode(new_nodes_va, kb_menu_id,
+             kNodeOptions,
+             3u,
+             2u,
+             kb_basic_id,
+             kNodeRecomp,
+             0u,
+             1u, 1u, 1u,
+             3u);
+    WriteStringRow(new_strings_va, kb_menu_id, str_keyboard, str_neg1, str_opt_caption, str_warn_excel, str_neg1);
 
-    for (size_t i = 0; i < specs.size(); i++) {
-        const auto& sp = specs[i];
-        const uint32_t sid = sel_ids[i];
-        const uint32_t prev_id = (i == 0) ? 0u : sel_ids[i - 1];
-        const uint32_t next_sib = (i + 1 < specs.size()) ? sel_ids[i + 1] : kNodeDefault;
+    InitNode(new_nodes_va, kb_basic_id,
+             kb_menu_id,
+             uint32_t(std::size(kBasicActions)),
+             2u,
+             kb_basic_first,
+             0u,
+             kb_combo_id,
+             1u, 1u, 1u,
+             4u);
+    WriteStringRow(new_strings_va, kb_basic_id, str_kb_basic, str_neg1, str_empty_cap, str_warn_excel, str_neg1);
+
+    InitNode(new_nodes_va, kb_combo_id,
+             kb_menu_id,
+             uint32_t(std::size(kComboActions)),
+             2u,
+             kb_combo_first,
+             kb_basic_id,
+             kNodeKeyboardDefault,
+             1u, 1u, 1u,
+             4u);
+    WriteStringRow(new_strings_va, kb_combo_id, str_kb_combo, str_neg1, str_empty_cap, str_warn_excel, str_neg1);
+
+    InitNode(new_nodes_va, kNodeKeyboardDefault,
+             kb_menu_id,
+             0u,
+             3u,
+             0u,
+             kb_combo_id,
+             0u,
+             1u, 1u, 3u,
+             4u);
+    WriteStringRow(new_strings_va, kNodeKeyboardDefault, AllocGuestString("DEFAULT"), str_def_title, str_def_cap,
+                   str_warn_excel, str_warn_id);
+
+    auto emit_kb_group = [&](const t6::keys::Action* actions, size_t count, uint32_t parent_id, uint32_t base_id) {
+        for (size_t i = 0; i < count; i++) {
+            const t6::keys::Action act = actions[i];
+            const uint32_t sid = base_id + uint32_t(i) * 3u;
+            const uint32_t prev_id = (i == 0) ? 0u : sid - 3u;
+            const uint32_t next_sib = (i + 1 < count) ? sid + 3u : 0u;
+            g_kb_row_id[size_t(act)] = sid;
+            g_kb_choice_va[size_t(act)][0] = AllocGuestBuffer(32u);
+            g_kb_choice_va[size_t(act)][1] = AllocGuestBuffer(32u);
+
+            InitNode(new_nodes_va, sid,
+                     parent_id,
+                     2u,
+                     4u,
+                     sid + 1u,
+                     prev_id,
+                     next_sib,
+                     1u, 1u, 1u,
+                     5u,
+                     0u);
+            WriteStringRow(new_strings_va, sid, AllocGuestString(t6::keys::Info(act).label), str_neg1, str_empty_cap,
+                           str_warn_excel, str_neg1);
+
+            for (uint32_t c = 0; c < 2u; c++) {
+                const uint32_t cid = sid + 1u + c;
+                InitNode(new_nodes_va, cid,
+                         sid,
+                         0u,
+                         2u,
+                         0u,
+                         c == 0u ? 0u : cid - 1u,
+                         c == 0u ? cid + 1u : 0u,
+                         1u, 1u, 1u,
+                         6u);
+                WriteStringRow(new_strings_va, cid, g_kb_choice_va[size_t(act)][c], str_neg1, str_empty_cap,
+                               str_warn_excel, str_neg1);
+            }
+        }
+    };
+
+    emit_kb_group(kBasicActions, std::size(kBasicActions), kb_basic_id, kb_basic_first);
+    emit_kb_group(kComboActions, std::size(kComboActions), kb_combo_id, kb_combo_first);
+    RefreshAllKbRows();
+
+    g_kb_menu_id = kb_menu_id;
+    g_kb_basic_id = kb_basic_id;
+    g_kb_combo_id = kb_combo_id;
+
+    auto emit_selector = [&](const SelectorSpec& sp, uint32_t sid, uint32_t parent, uint32_t prev_id,
+                             uint32_t next_sib) {
         const uint32_t first_choice = sid + 1u;
         const uint32_t nchoices = uint32_t(sp.choices.size());
         const uint32_t init_idx = std::min(SettingsToIndex(sp.kind), nchoices > 0 ? nchoices - 1u : 0u);
@@ -529,7 +808,7 @@ void BuildExpandedMenu() {
         g_sel_last[sp.kind] = init_idx;
 
         InitNode(new_nodes_va, sid,
-                 kNodeRecomp,
+                 parent,
                  nchoices,
                  4u,
                  first_choice,
@@ -559,7 +838,21 @@ void BuildExpandedMenu() {
             const uint32_t choice_va = AllocGuestString(sp.choices[c].c_str());
             WriteStringRow(new_strings_va, cid, choice_va, str_neg1, cap_va, str_warn_excel, str_neg1);
         }
+    };
+
+    for (size_t i = 0; i < specs.size(); i++) {
+        const uint32_t prev_id = (i == 0) ? 0u : sel_ids[i - 1];
+        const uint32_t next_sib = (i + 1 < specs.size()) ? sel_ids[i + 1] : kNodeDefault;
+        emit_selector(specs[i], sel_ids[i], kNodeRecomp, prev_id, next_sib);
     }
+
+    const uint32_t n_game = NodeVa(new_nodes_va, kNodeGameOption);
+    const uint32_t n_demo = NodeVa(new_nodes_va, kNodeDemoSkip);
+    const uint32_t n_gdef = NodeVa(new_nodes_va, kNodeGameDefault);
+    W32(n_game + 0x08, 8u);
+    W32(n_demo + 0x18, lang_sid);
+    W32(n_gdef + 0x14, lang_sid);
+    emit_selector(lang_spec, lang_sid, kNodeGameOption, kNodeDemoSkip, kNodeGameDefault);
 
     InitNode(new_nodes_va, kNodeDefault,
              kNodeRecomp,
@@ -580,33 +873,45 @@ void BuildExpandedMenu() {
     W32(kMenuMgrVa + 0x04, g_nodes_va);
     g_expanded = true;
 
-    LOGR("t6: installed native RECOMP SETTINGS submenu (%u total nodes, %zu selectors + DEFAULT)", total_nodes,
-         specs.size());
+    LOGR("t6: installed native RECOMP SETTINGS, KEYBOARD SETUP, and GAME OPTIONS LANGUAGE (%u total nodes)",
+         total_nodes);
 }
 
 }  // namespace
 
 void PatchRecompMenu() {
     const uint32_t n_opt = NodeVa(kOrigNodesBase, kNodeOptions);
+    const uint32_t n_game = NodeVa(kOrigNodesBase, kNodeGameOption);
+    const uint32_t n_demo = NodeVa(kOrigNodesBase, kNodeDemoSkip);
+    const uint32_t n_gdef = NodeVa(kOrigNodesBase, kNodeGameDefault);
     const uint32_t n_sys = NodeVa(kOrigNodesBase, kNodeSystem);
     const uint32_t n_rec = NodeVa(kOrigNodesBase, kNodeRecomp);
     const uint32_t n_def = NodeVa(kOrigNodesBase, kNodeDefault);
 
     if (R32(n_opt + 0x00) != kNodeOptions || R32(n_opt + 0x08) != 4u || R32(n_opt + 0x10) != kNodeGameOption ||
+        R32(n_game + 0x00) != kNodeGameOption || R32(n_game + 0x08) != 7u ||
+        R32(n_demo + 0x18) != kNodeGameDefault || R32(n_gdef + 0x14) != kNodeDemoSkip ||
         R32(n_sys + 0x00) != kNodeSystem || R32(n_sys + 0x04) != kNodeOptions || R32(n_sys + 0x08) != 5u ||
         R32(n_sys + 0x10) != kNodeRecomp || R32(n_sys + 0x18) != 0u ||
         R32(n_rec + 0x00) != kNodeRecomp || R32(n_rec + 0x04) != kNodeSystem || R32(n_rec + 0x18) != kNodeDefault ||
         R32(n_rec + 0x24) != 8u ||
         R32(n_def + 0x00) != kNodeDefault || R32(n_def + 0x14) != kNodeRecomp ||
-        R32(kVtableConcrete + kNode125ActivateSlot) != kDefaultActivateFn) {
-        LOGR("t6: menu layout mismatch, skipping native RECOMP SETTINGS patch");
+        R32(kVtableConcrete + kNode125ActivateSlot) != kDefaultActivateFn ||
+        R32(kVtableConcrete + kNode136ActivateSlot) != kDefaultActivateFn) {
+        LOGR("t6: menu layout mismatch, skipping native menu patch");
         return;
     }
 
-    const uint32_t thunk = dispatch::HostThunk(&OnRestoreDefaults);
-    W32(kVtableConcrete + kNode125ActivateSlot, thunk);
+    const uint32_t kb_thunk = dispatch::HostThunk(&OnResetKeyboardDefaults);
+    W32(kVtableConcrete + kNode136ActivateSlot, kb_thunk);
+    if (R32(kVtableBase + kNode136ActivateSlot) == kDefaultActivateFn) {
+        W32(kVtableBase + kNode136ActivateSlot, kb_thunk);
+    }
+
+    const uint32_t def_thunk = dispatch::HostThunk(&OnRestoreDefaults);
+    W32(kVtableConcrete + kNode125ActivateSlot, def_thunk);
     if (R32(kVtableBase + kNode125ActivateSlot) == kDefaultActivateFn) {
-        W32(kVtableBase + kNode125ActivateSlot, thunk);
+        W32(kVtableBase + kNode125ActivateSlot, def_thunk);
     }
 
     g_image_verified = true;
@@ -669,6 +974,111 @@ void SyncNativeMenu() {
         app::ApplyDisplay();
         app::Save();
     }
+
+    t6::keys::Action active_act{};
+    bool active_alt = false;
+    bool in_sub = ActiveNativeKbAction(active_act, active_alt);
+    bool was_in_sub = g_kb_in_sub.exchange(in_sub, std::memory_order_relaxed);
+    if (in_sub && !was_in_sub) {
+        g_kb_sub_entered_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    } else if (!in_sub && was_in_sub && g_kb_capture.exchange(false, std::memory_order_acq_rel)) {
+        RefreshAllKbRows();
+    }
+
+    if (!g_kb_capture.load(std::memory_order_acquire) && t6::keys::Revision() != g_kb_last_rev) {
+        RefreshAllKbRows();
+    }
+}
+
+bool OnNativeKeyDown(uintptr_t wp, intptr_t lp) {
+    int vk = t6::keys::ResolveMessageVk(wp, lp);
+    if (g_kb_capture.load(std::memory_order_acquire)) {
+        if (vk == VK_F10) {
+            int act_idx = g_kb_capture_act.load(std::memory_order_relaxed);
+            g_kb_capture.store(false, std::memory_order_release);
+            if (act_idx >= 0 && act_idx < int(t6::keys::kActionCount)) RefreshKbRow(t6::keys::Action(act_idx));
+            return false;
+        }
+        if (vk == VK_F3) return true;
+        if (GetTickCount64() - g_kb_capture_start_ms.load(std::memory_order_relaxed) < 60) return true;
+        int act_idx = g_kb_capture_act.load(std::memory_order_relaxed);
+        bool is_alt = g_kb_capture_alt.load(std::memory_order_relaxed);
+        g_kb_capture.store(false, std::memory_order_release);
+        g_kb_capture_done_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        g_kb_wait_release.store(true, std::memory_order_relaxed);
+        if (act_idx >= 0 && act_idx < int(t6::keys::kActionCount)) {
+            auto act = t6::keys::Action(act_idx);
+            if (vk == VK_ESCAPE) {
+                RefreshKbRow(act);
+                g_pending_sfx.store(kSfxCancel, std::memory_order_release);
+            } else {
+                int new_vk = (vk == VK_DELETE) ? 0 : vk;
+                if (is_alt) t6::keys::SetAlt(act, new_vk);
+                else t6::keys::SetPrimary(act, new_vk);
+                app::Save();
+                RefreshKbRow(act);
+                g_kb_last_rev = t6::keys::Revision();
+                g_pending_sfx.store(new_vk ? kSfxConfirm : kSfxCancel, std::memory_order_release);
+            }
+        }
+        return true;
+    }
+
+    t6::keys::Action act{};
+    bool is_alt = false;
+    if (!ActiveNativeKbAction(act, is_alt) || !g_kb_in_sub.load(std::memory_order_relaxed)) return false;
+    uint64_t now = GetTickCount64();
+    if (now - g_kb_sub_entered_ms.load(std::memory_order_relaxed) < 220 ||
+        now - g_kb_capture_done_ms.load(std::memory_order_relaxed) < 220) {
+        return false;
+    }
+
+    if (vk == VK_DELETE) {
+        if (is_alt) t6::keys::SetAlt(act, 0);
+        else t6::keys::SetPrimary(act, 0);
+        app::Save();
+        RefreshKbRow(act);
+        g_kb_last_rev = t6::keys::Revision();
+        g_pending_sfx.store(kSfxCancel, std::memory_order_release);
+        return true;
+    }
+
+    if (vk == VK_RETURN || vk == VK_SPACE || vk == t6::keys::Primary(t6::keys::kLk) ||
+        vk == t6::keys::Alt(t6::keys::kLk)) {
+        StartNativeCapture(act, is_alt);
+        return true;
+    }
+
+    return false;
+}
+
+bool OnNativePad(const input::Pad& raw_pad, const input::Pad& combined) {
+    bool raw_a = (raw_pad.buttons & input::kA) != 0;
+    if (g_kb_capture.load(std::memory_order_acquire)) {
+        g_prev_raw_a.store(raw_a, std::memory_order_relaxed);
+        return true;
+    }
+    if (g_kb_wait_release.load(std::memory_order_relaxed)) {
+        g_prev_raw_a.store(raw_a, std::memory_order_relaxed);
+        uint64_t elapsed = GetTickCount64() - g_kb_capture_done_ms.load(std::memory_order_relaxed);
+        if (elapsed < 180 || combined.buttons != 0) return true;
+        g_kb_wait_release.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    bool prev_a = g_prev_raw_a.exchange(raw_a, std::memory_order_relaxed);
+    if (raw_a && !prev_a) {
+        t6::keys::Action act{};
+        bool is_alt = false;
+        if (ActiveNativeKbAction(act, is_alt) && g_kb_in_sub.load(std::memory_order_relaxed)) {
+            uint64_t now = GetTickCount64();
+            if (now - g_kb_sub_entered_ms.load(std::memory_order_relaxed) >= 220 &&
+                now - g_kb_capture_done_ms.load(std::memory_order_relaxed) >= 220) {
+                StartNativeCapture(act, is_alt);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 }  // namespace t6

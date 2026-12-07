@@ -19,13 +19,21 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
     switch (msg) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if (!(lp & kKeyWasDown) && t6::menu::OnKeyDown(wp, lp)) {
+                *result = 0;
+                return true;
+            }
+            if (!(lp & kKeyWasDown) && !t6::menu::Open() && t6::OnNativeKeyDown(wp, lp)) {
+                *result = 0;
+                return true;
+            }
             if (!(lp & kKeyWasDown) && wp == VK_F10) {
                 t6::menu::Toggle();
                 *result = 0;
                 return true;
             }
             if (msg == WM_KEYDOWN && wp == VK_ESCAPE && t6::menu::Open()) {
-                t6::menu::Toggle();
+                t6::menu::SetOpen(false);
                 *result = 0;
                 return true;
             }
@@ -61,17 +69,22 @@ const app::GameInfo app::kGame = {
     .options = {
         {"fps_counter", t6::menu::FpsCounterFlag(), nullptr},
     },
-    .load = nullptr,
-    .save = nullptr,
+    .load = t6::keys::Load,
+    .save = t6::keys::Save,
     .init = nullptr,
     .loaded = t6::PatchRecompMenu,
     .window = nullptr,
     .message = Message,
     .ui = t6::menu::DrawUi,
     .pad = [](int port, input::Pad& pad) {
+        input::Pad raw = pad;
         input::Pad combined = pad;
         if (port == input::KeyboardPort()) t6::keys::Merge(combined);
-        if (t6::menu::SuppressPad(combined)) {
+        bool suppress = t6::menu::SuppressPad(combined);
+        if (!suppress && (port == 0 || port == input::KeyboardPort())) {
+            suppress = t6::OnNativePad(raw, combined);
+        }
+        if (suppress) {
             pad.buttons = 0;
             pad.left_trigger = 0;
             pad.right_trigger = 0;
@@ -92,4 +105,6 @@ const app::GameInfo app::kGame = {
         .bar_full = 0xFFC7292E,
         .lit_text = 0xFFEDE8E3,
     },
+    .languages = {app::kEnglish, app::kJapanese, app::kFrench, app::kGerman, app::kSpanish, app::kItalian,
+                  app::kKorean, app::kRussian},
 };
