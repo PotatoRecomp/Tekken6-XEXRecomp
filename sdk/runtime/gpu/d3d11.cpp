@@ -4,6 +4,7 @@
 #include "gpu/backend.h"
 #include "gpu/backend_common.h"
 #include "gpu/compiler.h"
+#include "gpu/dxbc_emit.h"
 #include "gpu/latency.h"
 #include "gpu/manifest.h"
 #include "gpu/prof.h"
@@ -1080,9 +1081,12 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     v = std::make_unique<Variant>();
     v->manifest_recorded = true;
     manifest::Record(s->stage, s->code, s->hash, opt);
+    g_perf.shaders++;
+    if (EmitDxbc(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc, v->dxbc)) {
+        return v.get();
+    }
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxbc);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_5_0" : L"ps_5_0";
-    g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxbc, ShaderTarget::Dxbc)) return v.get();
     if (Async()) {
         v->building = true;

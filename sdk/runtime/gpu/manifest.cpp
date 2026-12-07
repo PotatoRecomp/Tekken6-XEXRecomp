@@ -22,6 +22,7 @@
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/compiler.h"
+#include "gpu/dxbc_emit.h"
 
 namespace gpu::manifest {
 
@@ -232,6 +233,7 @@ void StartPrebuild(ShaderTarget target) {
             ShaderOptions opt = e.opt;
             opt.sampler_heap = (target == ShaderTarget::Dxil);
             ShaderInfo info;
+            if (EmitDxbc(e.stage, e.code.data(), e.code.size(), opt, info, target, tmp)) continue;
             std::string hlsl = TranslateShader(e.stage, e.code.data(), e.code.size(), opt, info, target);
             const wchar_t* profile = ProfileFor(e.stage, target);
             if (!FindHlsl(hlsl, profile, tmp, target)) {
@@ -292,6 +294,10 @@ int PrebuildSync(ShaderTarget target) {
         ShaderOptions opt = e.opt;
         opt.sampler_heap = (target == ShaderTarget::Dxil);
         ShaderInfo info;
+        if (EmitDxbc(e.stage, e.code.data(), e.code.size(), opt, info, target, tmp)) {
+            cached++;
+            continue;
+        }
         std::string hlsl = TranslateShader(e.stage, e.code.data(), e.code.size(), opt, info, target);
         const wchar_t* profile = ProfileFor(e.stage, target);
         if (FindHlsl(hlsl, profile, tmp, target)) {

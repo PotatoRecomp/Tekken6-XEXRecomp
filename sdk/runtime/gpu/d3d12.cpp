@@ -1,5 +1,6 @@
 #include "gpu/backend.h"
 #include "gpu/compiler.h"
+#include "gpu/dxbc_emit.h"
 #include "gpu/ext.h"
 #include "gpu/latency.h"
 #include "gpu/manifest.h"
@@ -11,7 +12,7 @@
 #include <dxgi1_6.h>
 
 #include <algorithm>
-#include <cstdlib>  // DEBUG (temporary): getenv
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -1811,13 +1812,19 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     v->opt = opt;
     v->manifest_recorded = true;
     manifest::Record(s->stage, s->code, s->hash, opt);
+    char stg = s->stage == ShaderStage::Vertex ? 'V' : 'P';
+    g_perf.shaders++;
     int64_t tr0 = prof::Enabled() ? prof::NowNs() : 0;
+    if (EmitDxbc(s->stage, s->code.data(), s->code.size(), opt, v->info, ShaderTarget::Dxil, v->dxil)) {
+        if (tr0) prof::OnTranslateMs(double(prof::NowNs() - tr0) / 1e6);
+        v->key = Hash64(v->dxil.data(), v->dxil.size());
+        prof::OnVariantCreate(stg, s->hash, opt.alpha_test, true);
+        return v.get();
+    }
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);
     if (tr0) prof::OnTranslateMs(double(prof::NowNs() - tr0) / 1e6);
-    char stg = s->stage == ShaderStage::Vertex ? 'V' : 'P';
     if (prof::DumpEnabled()) prof::DumpHlsl(stg, key, hlsl);
     const wchar_t* profile = s->stage == ShaderStage::Vertex ? L"vs_6_0" : L"ps_6_0";
-    g_perf.shaders++;
     if (FindHlsl(hlsl, profile, v->dxil)) {
         v->key = Hash64(v->dxil.data(), v->dxil.size());
         prof::OnVariantCreate(stg, s->hash, opt.alpha_test, true);
