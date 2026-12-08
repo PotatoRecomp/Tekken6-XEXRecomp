@@ -13,6 +13,7 @@
 #include <chrono>
 #include <csignal>
 #include <cwchar>
+#include <mutex>
 #include <thread>
 
 #include <imgui.h>
@@ -209,6 +210,8 @@ namespace {
 // the game window's monitor's refresh rate, read again each second (a mode change, a move to another monitor); 0
 // when unreadable
 uint32_t RefreshRate() {
+    static std::mutex lock;
+    std::lock_guard hold(lock);
     static uint32_t rate = 0;
     static ULONGLONG next = 0;
     if (ULONGLONG now = GetTickCount64(); now >= next) {
@@ -227,11 +230,19 @@ uint32_t RefreshRate() {
 
 }  // namespace
 
+uint32_t FrameRateCap() {
+    uint32_t cap = Get().fps_cap;
+    return cap == kFpsCapRefresh ? RefreshRate() : cap;
+}
+
+uint32_t DisplayRate() {
+    return RefreshRate();
+}
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
-    uint32_t cap = Get().fps_cap;
-    if (cap == kFpsCapRefresh) cap = RefreshRate();
+    uint32_t cap = FrameRateCap();
     auto now = clock::now();
     if (!cap) {
         next = now;

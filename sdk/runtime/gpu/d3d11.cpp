@@ -418,6 +418,7 @@ public:
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void Present(const uint32_t front[6]) override;
+    void Rerun(uint32_t run, uint32_t runs) override;
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
@@ -652,6 +653,8 @@ private:
     std::vector<KeptVertices> kept_vertices_ = std::vector<KeptVertices>(kKeptUploads);
     std::vector<KeptIndices> kept_indices_ = std::vector<KeptIndices>(kKeptUploads);
     uint64_t draw_fences_ = 0;  // DrawArgs::fences of the last draw
+    bool again_ = false;  // a run after the first: its uploads taken from the first
+    bool more_ = false;   // a run follows: its uploads and textures are kept for it
     uint64_t upload_epoch_ = 1;  // a new fence or the data ring starting over: kept uploads go
 
     std::chrono::steady_clock::time_point fps_start_ = std::chrono::steady_clock::now();
@@ -1449,6 +1452,12 @@ void D3D11Backend::HashAhead() {
     pool_.Start(hash_ahead_.size(), hash_job_);
 }
 
+void D3D11Backend::Rerun(uint32_t run, uint32_t runs) {
+    again_ = run > 0;
+    more_ = run + 1 < runs;
+    if (!again_) upload_epoch_++;
+}
+
 // EnsureTexture once per fetch constant and frame
 Texture* D3D11Backend::FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t) {
     std::array<uint32_t, 6> key;
@@ -1617,7 +1626,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
     bool same = kept.epoch == upload_epoch_ && kept.data == a.indices && kept.count == a.count &&
                 kept.format == format;
     uint32_t offset = kept.offset;
-    if (a.fenced && same) {
+    if ((a.fenced || again_) && same) {
         min = kept.min;
         max = kept.max;
     } else {
@@ -1632,7 +1641,7 @@ bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_
         min = r.min;
         max = r.max;
         offset = ib.offset;
-        if (a.fenced) kept = {a.indices, a.count, format, upload_epoch_, offset, min, max};
+        if (a.fenced || more_) kept = {a.indices, a.count, format, upload_epoch_, offset, min, max};
     }
     if (Latch(binds_.index_offset, offset)) ctx_->IASetIndexBuffer(data_.buffer.Get(), DXGI_FORMAT_R32_UINT, offset);
     return true;
@@ -1730,11 +1739,11 @@ void D3D11Backend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32
             KeptVertices& kept = kept_vertices_[KeptSlot(sf.data, first, end)];
             bool same = kept.epoch == upload_epoch_ && kept.data == sf.data && kept.first == first &&
                         kept.end == end;
-            if (a.fenced && same) {
+            if ((a.fenced || again_) && same) {
                 copied.emplace_back(key, uint32_t(kept.offset - first));
             } else {
                 Alloc v = Upload(data_, uint32_t(std::max<uint64_t>(bytes, 16)), 16);
-                if (a.fenced) kept = {sf.data, first, end, upload_epoch_, v.offset};
+                if (a.fenced || more_) kept = {sf.data, first, end, upload_epoch_, v.offset};
                 if (bytes && v.cpu) std::memcpy(v.cpu, sf.data + (first - sf.first), size_t(bytes));
                 copied.emplace_back(key, uint32_t(v.offset - first));
             }
@@ -2289,8 +2298,11 @@ void D3D11Backend::Present(const uint32_t front[6]) {
     }
     presents_++;
     frame_++;
-    HashAhead();
-    frame_textures_.clear();
+    if (!more_) {
+        HashAhead();
+        frame_textures_.clear();
+    }
+    again_ = more_ = false;
     WaitFrame(uint32_t(frame_ % kFrames));
     LandCpuReads();
     if (texturedumper::Update()) ReleasePackTextures();

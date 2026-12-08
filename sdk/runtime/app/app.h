@@ -165,6 +165,10 @@ extern const GameInfo kGame;
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();
+// the fps cap in frames a second, the monitor's refresh rate for kFpsCapRefresh, 0 unlimited; any thread
+uint32_t FrameRateCap();
+// the game window's monitor's refresh rate, 0 when unreadable; any thread
+uint32_t DisplayRate();
 // each Swap: waits while the window is in the background or minimized, with the guest's clocks and sound stopped
 void WaitWhileUnfocused();
 

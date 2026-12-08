@@ -52,6 +52,9 @@ public:
     virtual void Copy(const CopyArgs&) {}
     // front: the frame buffer's texture fetch constant, host order
     virtual void Present(const uint32_t front[6]) = 0;
+    // a held frame's commands run runs times, presented each time: called before each run, from 0; the buffers its
+    // draws read stay unchanged until the last, and its textures may be taken as they were for the first
+    virtual void Rerun(uint32_t /*run*/, uint32_t /*runs*/) {}
     // the title's gamma ramp for the frames presented from now: red, green, blue, 256 entries each, host order
     virtual void SetGamma(const uint16_t* /*ramp*/) {}
     // occlusion: pixels passing between Begin and End, false while the GPU is not past them; the caller numbers them

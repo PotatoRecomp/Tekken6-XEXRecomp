@@ -65,6 +65,9 @@ constexpr uint32_t kFontMgrPtrVa = 0x8296C694u;
 constexpr uint32_t kFontIconMgrPtrVa = 0x8296C688u;
 constexpr uint32_t kFontDrawVtableSlotVa = 0x8207ADECu;
 constexpr uint32_t kOrigFontDrawFn = 0x823634F0u;
+constexpr uint32_t kScrollTextFadeInSlotVa = 0x8207B8ACu;
+constexpr uint32_t kOrigScrollTextFadeInFn = 0x8236C1D8u;
+constexpr uint32_t kTextWidgetLayoutFn = 0x82368808u;
 constexpr uint32_t kFontPrintfFn = 0x823612D0u;
 constexpr uint32_t kGetFontIdFn = 0x82228870u;
 constexpr uint32_t kFmtFontSetupVa = 0x82011BD4u;
@@ -150,6 +153,8 @@ uint32_t g_sel_last[kSelCount] = {};
 uint32_t g_kb_menu_id = 0;
 uint32_t g_kb_basic_id = 0;
 uint32_t g_kb_combo_id = 0;
+uint32_t g_exit_id = 0;
+bool g_exiting = false;
 uint32_t g_kb_row_id[t6::keys::kActionCount] = {};
 uint32_t g_kb_choice_va[t6::keys::kActionCount][2] = {};
 uint32_t g_kb_last_rev = 0;
@@ -468,6 +473,16 @@ void OnFontDraw(PPCContext& __restrict ctx, uint8_t* base) {
     ppc_icall(ctx, base, kOrigFontDrawFn);
 }
 
+void OnScrollTextFadeIn(PPCContext& __restrict ctx, uint8_t* base) {
+    const uint32_t widget_va = uint32_t(ctx.r[3]);
+    if (widget_va && g_exit_id && std::strcmp(reinterpret_cast<const char*>(base + widget_va + 92u), "EXIT") == 0) {
+        constexpr char kExitHint[] = "Exit the game.";
+        std::memcpy(base + widget_va + 92u, kExitHint, sizeof(kExitHint));
+        kernel::CallGuest(ctx, kTextWidgetLayoutFn, {widget_va});
+    }
+    ppc_icall(ctx, base, kOrigScrollTextFadeInFn);
+}
+
 void OnParticleCollectorTask(PPCContext& __restrict ctx, uint8_t* base) {
     if (auto ev = kernel::FromHandle(R32(kParticleBarrierEventVa))) {
         std::lock_guard lock(kernel::DispatchLock());
@@ -656,6 +671,7 @@ void BuildExpandedMenu() {
     for (const auto& sp : specs) extra += 1u + uint32_t(sp.choices.size());
     extra += 1u + uint32_t(lang_spec.choices.size());
     extra += 3u + uint32_t(t6::keys::kActionCount) * 3u;
+    extra += 2u;
     const uint32_t total_nodes = kOrigNodeCount + extra;
 
     const uint32_t new_nodes_va = mem::AllocSystem(total_nodes * kNodeStride, 16);
@@ -689,6 +705,8 @@ void BuildExpandedMenu() {
     const uint32_t kb_combo_id = next_id++;
     const uint32_t kb_basic_first = next_id;
     const uint32_t kb_combo_first = kb_basic_first + uint32_t(std::size(kBasicActions)) * 3u;
+    next_id += uint32_t(t6::keys::kActionCount) * 3u;
+    const uint32_t exit_id = next_id;
 
     W32(n_opt + 0x08, 6u);
     W32(n_sys + 0x18, kNodeRecomp);
@@ -792,6 +810,39 @@ void BuildExpandedMenu() {
     emit_kb_group(kBasicActions, std::size(kBasicActions), kb_basic_id, kb_basic_first);
     emit_kb_group(kComboActions, std::size(kComboActions), kb_combo_id, kb_combo_first);
     RefreshAllKbRows();
+
+    const uint32_t main_id = R32(n_opt + 0x04);
+    const uint32_t after = R32(n_opt + 0x18);
+    if (main_id < kOrigNodeCount && after < kOrigNodeCount) {
+        const uint32_t depth = R32(n_opt + 0x54);
+        W32(NodeVa(new_nodes_va, main_id) + 0x08, R32(NodeVa(new_nodes_va, main_id) + 0x08) + 1u);
+        W32(n_opt + 0x18, exit_id);
+        if (after) W32(NodeVa(new_nodes_va, after) + 0x14, exit_id);
+        InitNode(new_nodes_va, exit_id,
+                 main_id,
+                 1u,
+                 2u,
+                 exit_id + 1u,
+                 kNodeOptions,
+                 after,
+                 R32(n_opt + 0x20), R32(n_opt + 0x24), R32(n_opt + 0x28),
+                 depth);
+        const uint32_t str_exit = AllocGuestString("EXIT");
+        WriteStringRow(new_strings_va, exit_id, str_exit, str_neg1, str_neg1, str_warn_excel, str_neg1);
+        InitNode(new_nodes_va, exit_id + 1u,
+                 exit_id,
+                 0u,
+                 2u,
+                 0u,
+                 0u,
+                 0u,
+                 1u, 1u, 1u,
+                 depth + 1u);
+        WriteStringRow(new_strings_va, exit_id + 1u, str_exit, str_neg1, str_empty_cap, str_warn_excel, str_neg1);
+        g_exit_id = exit_id;
+    } else {
+        LOGR("t6: main menu layout mismatch, no EXIT");
+    }
 
     g_kb_menu_id = kb_menu_id;
     g_kb_basic_id = kb_basic_id;
@@ -925,6 +976,10 @@ void PatchRecompMenu() {
         LOGR("t6: font draw vtable mismatch, skipping native FPS counter hook");
     }
 
+    if (R32(kScrollTextFadeInSlotVa) == kOrigScrollTextFadeInFn) {
+        W32(kScrollTextFadeInSlotVa, dispatch::HostThunk(&OnScrollTextFadeIn));
+    }
+
     if (R32(kParticleCollectorVtableSlotVa) == kOrigParticleCollectorFn &&
         R32(kParticleWorkerVtableSlotVa) == kOrigParticleWorkerFn) {
         W32(kParticleCollectorVtableSlotVa, dispatch::HostThunk(&OnParticleCollectorTask));
@@ -973,6 +1028,11 @@ void SyncNativeMenu() {
         g_display_dirty = false;
         app::ApplyDisplay();
         app::Save();
+    }
+
+    if (g_exit_id && !g_exiting && R8(NodeVa(g_nodes_va, g_exit_id) + 0x58) == 1u) {
+        g_exiting = true;
+        PostMessageW(static_cast<HWND>(app::Window()), WM_CLOSE, 0, 0);
     }
 
     t6::keys::Action active_act{};

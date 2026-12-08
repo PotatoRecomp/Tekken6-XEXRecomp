@@ -731,6 +731,7 @@ public:
     void Resolve(const State& s, const ResolveArgs& r) override;
     void Copy(const CopyArgs& c) override;
     void Present(const uint32_t front[6]) override;
+    void Rerun(uint32_t run, uint32_t runs) override { more_ = run + 1 < runs; }
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
@@ -923,6 +924,7 @@ private:
     uint64_t frame_ = 0;
     uint64_t presents_ = 0;
     bool tearing_ = false;
+    bool more_ = false;  // a run of a held frame follows: the textures this one bound are kept for it
     uint32_t swap_w_ = 0, swap_h_ = 0;
     uint32_t guest_w_ = 0, guest_h_ = 0;
     float scale_ = 1;
@@ -3868,8 +3870,11 @@ void D3D12Backend::Present(const uint32_t front[6]) {
     for (const UploadChunk& c : LaneRing().list) g_perf.upload_bytes += c.used;
     presents_++;
     frame_++;
-    HashAhead();
-    frame_textures_.clear();
+    if (!more_) {
+        HashAhead();
+        frame_textures_.clear();
+    }
+    more_ = false;
     Frame& next = CurrentFrame();
     WaitFence(next.fence);
     LandCpuReads();

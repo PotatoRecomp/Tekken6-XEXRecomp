@@ -93,7 +93,10 @@ void LogSystem() {
         LOGR("GPU %zu: %s%s", seen.size(), dd.DeviceString, (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) ? " (primary)" : "");
     }
     Mode desk = Desktop();
-    LOGR("Desktop: %ux%u", desk.width, desk.height);
+    DEVMODEA dm{};
+    dm.dmSize = sizeof(dm);
+    uint32_t hz = EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+    LOGR("Desktop: %ux%u, %u Hz", desk.width, desk.height, hz);
     LogSettings();
 }
 

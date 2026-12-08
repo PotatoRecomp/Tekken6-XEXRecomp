@@ -45,8 +45,8 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
             }
             break;
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && t6::menu::Open()) {
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));  // IDC_ARROW
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(t6::menu::Open() ? LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) : nullptr);  // IDC_ARROW
                 *result = TRUE;
                 return true;
             }
