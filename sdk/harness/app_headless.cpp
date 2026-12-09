@@ -15,6 +15,10 @@ Settings& Get() {
     static Settings s;
     return s;
 }
+std::atomic<bool>& HdrDisplay() {
+    static std::atomic<bool> on{false};
+    return on;
+}
 Renderer DefaultRenderer() { return Renderer::D3D12; }
 void Load() {}
 void Save() {}

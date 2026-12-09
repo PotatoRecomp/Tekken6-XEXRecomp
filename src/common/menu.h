@@ -27,6 +27,7 @@ bool OnKeyDown(uintptr_t wp, intptr_t lp);
 bool SuppressPad(const input::Pad& pad);
 void DrawUi(double fps);
 bool* FpsCounterFlag();
+bool* MotionBlurFlag();
 
 std::vector<app::Mode> DisplayModes();
 std::vector<app::Renderer> SupportedRenderers();

@@ -60,6 +60,8 @@ int ResolveMessageVk(uintptr_t wp, intptr_t lp);
 void Load(const void* toml_table);
 void Save(void* toml_table);
 
+void OnKeyEvent(bool down, uintptr_t wp, intptr_t lp);
+void ClearState();
 void Merge(input::Pad& pad);
 
 }  // namespace t6::keys

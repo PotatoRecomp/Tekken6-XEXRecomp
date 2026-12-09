@@ -19,6 +19,7 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
     switch (msg) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
             if (!(lp & kKeyWasDown) && t6::menu::OnKeyDown(wp, lp)) {
                 *result = 0;
                 return true;
@@ -37,6 +38,25 @@ bool Message(void* /*hwnd*/, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* 
                 *result = 0;
                 return true;
             }
+            if (t6::menu::Open()) {
+                *result = 0;
+                return true;
+            }
+            if (wp != VK_F3) t6::keys::OnKeyEvent(true, wp, lp);
+            break;
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            t6::keys::OnKeyEvent(false, wp, lp);
+            if (t6::menu::Open()) {
+                *result = 0;
+                return true;
+            }
+            break;
+        case WM_KILLFOCUS:
+            t6::keys::ClearState();
+            break;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) t6::keys::ClearState();
             break;
         case WM_SYSCOMMAND:
             if ((wp & 0xFFF0) == SC_KEYMENU) {
@@ -68,6 +88,7 @@ const app::GameInfo app::kGame = {
     .images = {{"default.xex", "Tekken6"}},
     .options = {
         {"fps_counter", t6::menu::FpsCounterFlag(), nullptr},
+        {"motion_blur", t6::menu::MotionBlurFlag(), nullptr},
     },
     .load = t6::keys::Load,
     .save = t6::keys::Save,

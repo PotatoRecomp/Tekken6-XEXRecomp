@@ -20,6 +20,7 @@ uint32_t Symbol(uint32_t index);  // a config symbol's address by its place in t
 PPCFunc* const* Table();  // for PPCContext::table
 PPCFunc* const* Imports();  // for PPCContext::imports
 uint32_t HostThunk(PPCFunc* fn);
+void Override(uint32_t guest, PPCFunc* fn, PPCFunc** orig_out = nullptr);
 
 // [xex] releases: the loaded image's XDK layout values by key, which image_symbols.h's XDK_ names read
 constexpr uint32_t kMaxLayoutKeys = 256;

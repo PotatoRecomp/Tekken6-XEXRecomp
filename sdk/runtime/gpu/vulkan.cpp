@@ -41,6 +41,7 @@
 #include "backends/imgui_impl_win32.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "gpu/hdr.h"
 #include "gpu/post_aa.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -704,7 +705,7 @@ struct PassConstants {
     float colour[4] = {};
 };
 
-enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Count };
+enum class Pass : uint32_t { Resolve, ResolveMs, ResolveFilter, Blit, Hdr10, Count };
 
 // XEX_PERF: what one second of frames cost, logged once a second
 struct Perf {
@@ -954,9 +955,12 @@ private:
                  const PassConstants& c, const VkViewport& vp, const RECT& scissor, uint32_t samples = 1);
     bool ResizeSwap();
     bool Acquire(uint32_t& index);
-    void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, uint32_t index);
-    void ClearSwapImage(Image& bb);
-    void RenderUi(uint32_t index);
+    bool EnsureHdrTargets();
+    void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst);
+    void BlitFrame(const xenos::TextureFetch& t, Image& dst);
+    void ClearSwapImage(Image& bb, float alpha = 1.0f);
+    void RenderUi(Image& dst);
+    void DrawHdrComposite(Image& bb);
     void ShowFrame(const xenos::TextureFetch& t);
     void ApplySettings();
     VkPresentModeKHR PresentMode(bool vsync) const;
@@ -1031,6 +1035,11 @@ private:
     VkColorSpaceKHR swap_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t swap_w_ = 0;
     uint32_t swap_h_ = 0;
+    DisplayHdr hdr_;
+    bool hdr_want_ = false;
+    bool hdr_out_ = false;
+    Image hdr_frame_;
+    Image hdr_ui_;
     bool vsync_ = true;
     bool swap_stale_ = false;  // out of date or suboptimal: made again at the next present
     bool present_failed_ = false;  // logged once
@@ -1183,6 +1192,8 @@ VulkanBackend::~VulkanBackend() {
         pool_.Wait();
         DestroySwapImages();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+        DestroyImage(hdr_frame_);
+        DestroyImage(hdr_ui_);
         for (auto& [key, t] : targets_) DestroyImage(t.img);
         for (auto& [key, t] : textures_) DestroyImage(t.img);
         for (auto& [key, t] : pack_textures_) DestroyImage(t.img);
@@ -1492,6 +1503,29 @@ bool VulkanBackend::CreateSwapChain() {
         h = caps.currentExtent.height;
     }
     if (!w || !h) return true;
+    hdr_.Detect(hwnd);
+    bool hdr = hdr_.active && app::Get().hdr_output;
+    hdr_want_ = hdr;
+    swap_format_ = kSwapFormat;
+    swap_space_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    if (hdr) {
+        uint32_t fmt_n = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &fmt_n, nullptr);
+        std::vector<VkSurfaceFormatKHR> fmts(fmt_n);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &fmt_n, fmts.data());
+        for (const VkSurfaceFormatKHR& sf : fmts) {
+            if (sf.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+                swap_format_ = sf.format;
+                swap_space_ = sf.colorSpace;
+                break;
+            }
+        }
+        if (swap_space_ != VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+            LOGR("Vulkan: swap chain can't show HDR10, using SDR");
+        }
+    }
+    hdr_out_ = swap_space_ == VK_COLOR_SPACE_HDR10_ST2084_EXT;
     vsync_ = app::Get().vsync;
     VkSwapchainKHR old = swapchain_;
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
@@ -1548,6 +1582,18 @@ bool VulkanBackend::CreateSwapChain() {
     swap_w_ = w;
     swap_h_ = h;
     swap_stale_ = false;
+    if (hdr_out_ && vkSetHdrMetadataEXT) {
+        VkHdrMetadataEXT meta{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+        meta.displayPrimaryRed = {hdr_.red[0], hdr_.red[1]};
+        meta.displayPrimaryGreen = {hdr_.green[0], hdr_.green[1]};
+        meta.displayPrimaryBlue = {hdr_.blue[0], hdr_.blue[1]};
+        meta.whitePoint = {hdr_.white[0], hdr_.white[1]};
+        meta.maxLuminance = hdr_.peak_nits;
+        meta.minLuminance = hdr_.min_nits;
+        meta.maxContentLightLevel = hdr_.peak_nits;
+        meta.maxFrameAverageLightLevel = hdr_.paper_nits;
+        vkSetHdrMetadataEXT(device_, 1, &swapchain_, &meta);
+    }
     return true;
 }
 
@@ -2507,11 +2553,18 @@ VkPipeline VulkanBackend::EnsurePass(Pass p, VkFormat format, uint32_t samples) 
     uint64_t key = uint64_t(p) | uint64_t(format) << 8 | uint64_t(samples) << 40;
     auto [it, added] = pass_pipelines_.try_emplace(key, VK_NULL_HANDLE);
     if (!added) return it->second;
-    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit"};
+    static const char* const kEntries[] = {"resolve", "resolve", "resolve", "blit", "hdr10"};
     bool filter = p == Pass::ResolveFilter;
-    std::string defs = std::string("#define MS ") + (p == Pass::ResolveMs ? "1" : "0") + "\n#define FILTER " +
-                       (filter ? "1" : "0") + "\n";
-    std::string hlsl = std::string(kPassHead) + (filter ? kPostAaHlsl : "") + kPassBody;
+    std::string defs;
+    std::string hlsl;
+    if (p == Pass::Hdr10) {
+        defs = "#define HDR_STRIP 1\n";
+        hlsl = kHdr10Hlsl;
+    } else {
+        defs = std::string("#define MS ") + (p == Pass::ResolveMs ? "1" : "0") + "\n#define FILTER " +
+               (filter ? "1" : "0") + "\n";
+        hlsl = std::string(kPassHead) + (filter ? kPostAaHlsl : "") + kPassBody;
+    }
     auto module = [&](const std::string& src, const wchar_t* profile) {
         uint64_t hash = Hash64(src.data(), src.size(), uint64_t(profile[0]));
         VkShaderModule& m = pass_modules_[hash];
@@ -3711,17 +3764,22 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
 
 // Present
 
-// the window's size or the vsync setting changed: a new swap chain once the GPU is idle
+// the window's size, vsync or HDR setting changed: a new swap chain once the GPU is idle
 bool VulkanBackend::ResizeSwap() {
     HWND hwnd = static_cast<HWND>(app::Window());
+    hdr_.Detect(hwnd);
     RECT rc;
     GetClientRect(hwnd, &rc);
     uint32_t w = uint32_t(std::max<LONG>(rc.right - rc.left, 0));
     uint32_t h = uint32_t(std::max<LONG>(rc.bottom - rc.top, 0));
     if (!w || !h) return false;
-    bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || swap_stale_ || !swapchain_;
+    bool hdr = hdr_.active && app::Get().hdr_output;
+    bool changed = w != swap_w_ || h != swap_h_ || app::Get().vsync != vsync_ || hdr != hdr_want_ || swap_stale_ ||
+                   !swapchain_;
     if (!changed) return true;
     vkDeviceWaitIdle(device_);
+    DestroyImage(hdr_frame_);
+    DestroyImage(hdr_ui_);
     return CreateSwapChain() && swapchain_;
 }
 
@@ -3737,8 +3795,17 @@ bool VulkanBackend::Acquire(uint32_t& index) {
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
+bool VulkanBackend::EnsureHdrTargets() {
+    if (hdr_frame_.image && hdr_ui_.image && hdr_frame_.w == swap_w_ && hdr_frame_.h == swap_h_) return true;
+    Retire(hdr_frame_);
+    Retire(hdr_ui_);
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    return CreateImage(ImageDesc{VK_FORMAT_R16G16B16A16_UNORM, swap_w_, swap_h_, usage}, hdr_frame_) &&
+           CreateImage(ImageDesc{kSwapFormat, swap_w_, swap_h_, usage}, hdr_ui_);
+}
+
 // the frame over the window at the console's aspect, bars around it
-void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, uint32_t index) {
+void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, uint32_t h, Image& dst) {
     float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
     float vh = vw / aspect;
@@ -3749,29 +3816,76 @@ void VulkanBackend::BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t w, ui
     c.swizzle[0] = swizzle;
     VkViewport vp{(swap_w_ - vw) / 2, (swap_h_ - vh) / 2, vw, vh, 0, 1};
     RECT sc{0, 0, LONG(swap_w_), LONG(swap_h_)};
-    Image& bb = swap_images_[index];
-    RunPass(Pass::ResolveFilter, bb, bb.attach, swap_format_, src, c, vp, sc);
+    RunPass(Pass::ResolveFilter, dst, dst.attach, dst.format, src, c, vp, sc);
+}
+
+void VulkanBackend::BlitFrame(const xenos::TextureFetch& t, Image& dst) {
+    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
+    if (resolved != resolved_.end() && resolved->second.img.image) {
+        Resolved& r = resolved->second;
+        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
+        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
+        Transition(r.img, kReadOnly);
+        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, dst);
+    } else if (Texture* tex = EnsureTexture(t)) {
+        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, dst);
+    }
 }
 
 // black where the frame's box leaves bars; a swap chain image is an attachment alone
-void VulkanBackend::ClearSwapImage(Image& bb) {
+void VulkanBackend::ClearSwapImage(Image& bb, float alpha) {
     BeginRendering(bb, bb.attach);
     VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
-    a.clearValue.color = {{0, 0, 0, 1}};
+    a.clearValue.color = {{0, 0, 0, alpha}};
     VkClearRect cr{{{0, 0}, {bb.w, bb.h}}, 0, 1};
     vkCmdClearAttachments(Cmd(), 1, &a, 1, &cr);
 }
 
-void VulkanBackend::RenderUi(uint32_t index) {
+void VulkanBackend::RenderUi(Image& dst) {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
     if (app::kGame.ui) app::kGame.ui(fps_);
     ImGui::Render();
-    Image& bb = swap_images_[index];
-    BeginRendering(bb, bb.attach);
+    BeginRendering(dst, dst.attach);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Cmd());
+    Unbind();
+}
+
+void VulkanBackend::DrawHdrComposite(Image& bb) {
+    VkPipeline pipeline = EnsurePass(Pass::Hdr10, swap_format_);
+    const float cb_data[4] = {hdr_.paper_nits, hdr_.peak_nits};
+    Alloc cb = Take(CurrentFrame().consts, sizeof(cb_data), ubo_align_);
+    if (!pipeline || !cb.cpu) return;
+    std::memcpy(cb.cpu, cb_data, sizeof(cb_data));
+    EndRendering();
+    Transition(hdr_frame_, kReadOnly);
+    Transition(hdr_ui_, kReadOnly);
+    BeginRendering(bb, bb.attach);
+    vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    SetViewport(0, 0, float(swap_w_), float(swap_h_));
+    VkRect2D sc{{0, 0}, {swap_w_, swap_h_}};
+    vkCmdSetScissor(Cmd(), 0, 1, &sc);
+    VkDescriptorBufferInfo buffer{cb.buffer, cb.offset, sizeof(cb_data)};
+    VkDescriptorImageInfo frame_view{VK_NULL_HANDLE, hdr_frame_.view, kReadOnly};
+    VkDescriptorImageInfo ui_view{VK_NULL_HANDLE, hdr_ui_.view, kReadOnly};
+    VkWriteDescriptorSet w[3] = {};
+    for (VkWriteDescriptorSet& x : w) {
+        x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        x.descriptorCount = 1;
+    }
+    w[0].dstBinding = 0;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w[0].pBufferInfo = &buffer;
+    w[1].dstBinding = kSpirvPassTexture;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[1].pImageInfo = &frame_view;
+    w[2].dstBinding = kSpirvPassTexture + 1;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[2].pImageInfo = &ui_view;
+    vkCmdPushDescriptorSetKHR(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pass_layout_, 0, 3, w);
+    vkCmdDraw(Cmd(), 4, 1, 0, 0);
     Unbind();
 }
 
@@ -3785,18 +3899,19 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     }
     Image& bb = swap_images_[index];
     bb.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ClearSwapImage(bb);
-    auto resolved = resolved_.find(ResolvedKey(t.base, 0));
-    if (resolved != resolved_.end() && resolved->second.img.image) {
-        Resolved& r = resolved->second;
-        uint32_t w = uint32_t(std::ceil(r.width * r.scale));
-        uint32_t h = uint32_t(std::ceil(r.height * r.scale));
-        Transition(r.img, kReadOnly);
-        BlitToSwap(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), w, h, index);
-    } else if (Texture* tex = EnsureTexture(t)) {
-        BlitToSwap(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), t.width, t.height, index);
+    if (!hdr_out_) {
+        ClearSwapImage(bb, 1.0f);
+        BlitFrame(t, bb);
+        RenderUi(bb);
+    } else if (EnsureHdrTargets()) {
+        ClearSwapImage(hdr_frame_, 0.0f);
+        BlitFrame(t, hdr_frame_);
+        ClearSwapImage(hdr_ui_, 0.0f);
+        RenderUi(hdr_ui_);
+        DrawHdrComposite(bb);
+    } else {
+        ClearSwapImage(bb, 1.0f);
     }
-    RenderUi(index);
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     Presenting p{CurrentFrame().acquired, rendered_[index]};
     Submit(false, &p);

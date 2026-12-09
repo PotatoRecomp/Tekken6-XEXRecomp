@@ -79,6 +79,13 @@ std::array<std::atomic<PPCFunc*>, kMaxHostThunks> g_host_thunks;
 std::atomic<uint32_t> g_host_thunk_count{0};
 std::mutex g_host_lock;
 
+struct PendingOverride {
+    uint32_t guest;
+    PPCFunc* fn;
+    PPCFunc** orig_out;
+};
+std::vector<PendingOverride> g_pending_overrides;
+
 PPCFunc* HostThunkFn(uint32_t va) {
     if (va < kHostThunkBase || (va & 3)) return nullptr;
     uint32_t i = (va - kHostThunkBase) / 4;
@@ -199,6 +206,13 @@ void Init() {
 #endif
     }
     LOGR("dispatch: %zu functions over %08X..%08X", n, g_lo, g_hi);
+    for (const PendingOverride& o : g_pending_overrides) {
+        if (!InCode(o.guest) || (o.guest & 3)) continue;
+        PPCFunc*& slot = g_table[(o.guest - g_lo) / 4];
+        if (o.orig_out) *o.orig_out = slot;
+        slot = o.fn;
+    }
+    g_pending_overrides.clear();
     BindImports();
 }
 
@@ -225,6 +239,18 @@ uint32_t HostThunk(PPCFunc* fn) {
     g_host_thunks[count].store(fn, std::memory_order_relaxed);
     g_host_thunk_count.store(count + 1, std::memory_order_release);
     return kHostThunkBase + count * 4;
+}
+
+void Override(uint32_t guest, PPCFunc* fn, PPCFunc** orig_out) {
+    std::lock_guard<std::mutex> lock(g_host_lock);
+    if (!g_table.empty()) {
+        if (!InCode(guest) || (guest & 3)) return;
+        PPCFunc*& slot = g_table[(guest - g_lo) / 4];
+        if (orig_out) *orig_out = slot;
+        slot = fn;
+        return;
+    }
+    g_pending_overrides.push_back({guest, fn, orig_out});
 }
 
 }  // namespace dispatch

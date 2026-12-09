@@ -128,8 +128,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::lock_guard lock(UiLock());
         if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
     }
-    input::NoteKey(msg, wp, lp);
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
+    input::NoteKey(msg, wp, lp);
     switch (msg) {
         case WM_KEYDOWN:
             if (wp == VK_F3) {
@@ -137,6 +137,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (diag::kDebug) WriteCrashDump(nullptr);  // host stacks too, for hangs
             }
             return 0;
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            if (wp != VK_F4) return 0;
+            break;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
                 // a changed display mode steps aside for the desktop, minimized, and comes back on return; not while

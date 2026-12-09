@@ -39,6 +39,7 @@ std::atomic<uint64_t> g_capture_done_ms{0};
 std::atomic<uint64_t> g_close_ms{0};
 std::atomic<bool> g_wait_release{false};
 bool g_fps_counter = false;
+bool g_motion_blur = false;
 
 bool g_display_held = false;
 app::Settings g_display{};
@@ -305,6 +306,14 @@ void DrawRows() {
     if (OptionRow("VERTICAL SYNC", OnOff(s.vsync))) {
         s.vsync = !s.vsync;
         SaveNow();
+    }
+    {
+        bool hdr_supported = app::HdrDisplay().load(std::memory_order_relaxed);
+        const char* val = hdr_supported ? OnOff(s.hdr_output) : "NOT SUPPORTED";
+        if (OptionRow("HDR OUTPUT", val, !hdr_supported)) {
+            s.hdr_output = !s.hdr_output;
+            SaveNow();
+        }
     }
     {
         std::string cap_text = FormatFpsCap(s.fps_cap);
@@ -667,6 +676,7 @@ void RestoreDefaults() {
     s.height = def.height;
     s.render_percent = def.render_percent;
     s.vsync = def.vsync;
+    s.hdr_output = def.hdr_output;
     s.fps_cap = def.fps_cap;
     s.renderer = def.renderer;
     s.async_shaders = def.async_shaders;
@@ -679,6 +689,7 @@ void RestoreDefaults() {
     s.dump_textures = def.dump_textures;
     s.texture_dump_format = def.texture_dump_format;
     g_fps_counter = false;
+    g_motion_blur = false;
     g_display_held = false;
     audio::SetOutputMode(s.audio_output);
     if (display_changed) app::ApplyDisplay();
@@ -689,6 +700,7 @@ bool Open() { return g_open.load(std::memory_order_relaxed) || g_kb_open.load(st
 
 void SetOpen(bool open) {
     bool prev = Open();
+    t6::keys::ClearState();
     if (!open) {
         g_capture_active.store(false, std::memory_order_release);
         g_kb_open.store(false, std::memory_order_relaxed);
@@ -708,6 +720,7 @@ void SetOpen(bool open) {
 void Toggle() { SetOpen(!Open()); }
 
 void OpenKeyboard(bool return_to_main) {
+    t6::keys::ClearState();
     g_capture_active.store(false, std::memory_order_release);
     g_capture_done_ms.store(GetTickCount64(), std::memory_order_relaxed);
     g_kb_return_to_main = return_to_main;
@@ -747,6 +760,7 @@ bool SuppressPad(const input::Pad& pad) {
 }
 
 bool* FpsCounterFlag() { return &g_fps_counter; }
+bool* MotionBlurFlag() { return &g_motion_blur; }
 
 void DrawUi(double fps) {
     t6::SetCurrentFps(fps);

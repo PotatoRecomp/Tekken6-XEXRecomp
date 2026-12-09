@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -74,7 +75,7 @@ constexpr uint32_t kFmtFontSetupVa = 0x82011BD4u;
 constexpr uint32_t kFmtFontDrawVa = 0x8207B2B4u;
 constexpr uint32_t kFpsTextX = 18u;
 constexpr uint32_t kFpsTextY = 24u;
-constexpr uint32_t kFpsTextScale = 80u;
+constexpr uint32_t kFpsTextScale = 70u;
 constexpr uint32_t kFpsTextColor = 0xFFFFFFFFu;
 
 constexpr uint32_t kParticleCollectorVtableSlotVa = 0x82010EFCu;
@@ -84,6 +85,18 @@ constexpr uint32_t kOrigParticleWorkerFn = 0x822E2BD0u;
 constexpr uint32_t kParticleWorkerBodyFn = 0x822E05C0u;
 constexpr uint32_t kParticleDoneCountVa = 0x82931280u;
 constexpr uint32_t kParticleBarrierEventVa = 0x82935CB8u;
+constexpr uint32_t kMotionBlurModeVa = 0x8297E3D4u;  // 0 = ON (576p + trails/blur), 1 = OFF (768p + no blur)
+constexpr uint32_t kRdataStartVa = 0x82000000u;
+constexpr uint32_t kRdataEndVa = 0x82170000u;
+constexpr uint32_t kOrigPostProcessFn = 0x8221DD08u;
+constexpr uint32_t kActiveScenePtrVa = 0x82829E2Cu;
+constexpr uint32_t kSceneDofSlotOffset = 500u;
+constexpr uint32_t kDofCheckReturnLr = 0x8241E43Cu;
+constexpr uint32_t kGameMgrHandleVa = 0x82735C70u;
+constexpr uint32_t kEdgeBlurAaShaderId = 0x1F0800A0u;
+constexpr uint32_t kEdgeBlurAaDisabledId = 0xFFFFFFFFu;
+constexpr uint32_t kInitRenderTargetsFn = 0x8221A878u;
+constexpr uint32_t kHighResColorTargetVa = 0x82730BD4u;
 
 constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, app::kFpsCapRefresh, 0};
 constexpr const char* kFpsCapLabels[] = {"30 FPS",  "60 FPS",  "75 FPS",  "90 FPS",  "120 FPS",
@@ -114,6 +127,7 @@ enum SelectorKind : size_t {
     kSelResolution,
     kSelRenderScale,
     kSelVsync,
+    kSelHdrOutput,
     kSelMaxFps,
     kSelFpsCounter,
     kSelRenderer,
@@ -149,12 +163,29 @@ uint32_t g_kb_hint_va = 0;
 uint32_t g_sel_node_id[kSelCount] = {};
 uint32_t g_sel_count[kSelCount] = {};
 uint32_t g_sel_last[kSelCount] = {};
+uint32_t g_hdr_choice_va[2] = {};
+int g_hdr_display_last = -1;
+
+void RefreshHdrChoices(bool force = false) {
+    if (!g_hdr_choice_va[0] || !g_hdr_choice_va[1]) return;
+    const int hdr_on = app::HdrDisplay().load(std::memory_order_relaxed) ? 1 : 0;
+    if (!force && hdr_on == g_hdr_display_last) return;
+    g_hdr_display_last = hdr_on;
+    const char* c0 = hdr_on ? "OFF" : "NOT SUPPORTED";
+    const char* c1 = hdr_on ? "ON" : "NOT SUPPORTED";
+    std::memset(kernel::g_base + g_hdr_choice_va[0], 0, 24u);
+    std::memset(kernel::g_base + g_hdr_choice_va[1], 0, 24u);
+    std::memcpy(kernel::g_base + g_hdr_choice_va[0], c0, std::strlen(c0) + 1u);
+    std::memcpy(kernel::g_base + g_hdr_choice_va[1], c1, std::strlen(c1) + 1u);
+}
 
 uint32_t g_kb_menu_id = 0;
 uint32_t g_kb_basic_id = 0;
 uint32_t g_kb_combo_id = 0;
 uint32_t g_exit_id = 0;
 bool g_exiting = false;
+bool g_mb_sys_open = false;
+uint32_t g_mb_node_last = 1u;
 uint32_t g_kb_row_id[t6::keys::kActionCount] = {};
 uint32_t g_kb_choice_va[t6::keys::kActionCount][2] = {};
 uint32_t g_kb_last_rev = 0;
@@ -252,6 +283,7 @@ bool ActiveNativeKbAction(t6::keys::Action& out_act, bool& out_alt, uint32_t* ou
 }
 
 void StartNativeCapture(t6::keys::Action act, bool is_alt) {
+    t6::keys::ClearState();
     g_kb_capture_act.store(int(act), std::memory_order_relaxed);
     g_kb_capture_alt.store(is_alt, std::memory_order_relaxed);
     g_kb_capture_start_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -289,6 +321,8 @@ uint32_t SettingsToIndex(SelectorKind kind) {
             return uint32_t((std::clamp(int(s.render_percent), 20, 200) - 20) / 10);
         case kSelVsync:
             return s.vsync ? 1u : 0u;
+        case kSelHdrOutput:
+            return (app::HdrDisplay().load(std::memory_order_relaxed) && s.hdr_output) ? 1u : 0u;
         case kSelMaxFps:
             for (size_t i = 0; i < std::size(kFpsCaps); i++) {
                 if (kFpsCaps[i] == s.fps_cap) return uint32_t(i);
@@ -351,6 +385,12 @@ void ApplyIndexToSettings(SelectorKind kind, uint32_t idx) {
         case kSelVsync:
             s.vsync = (idx != 0);
             app::Save();
+            break;
+        case kSelHdrOutput:
+            if (app::HdrDisplay().load(std::memory_order_relaxed)) {
+                s.hdr_output = (idx != 0);
+                app::Save();
+            }
             break;
         case kSelMaxFps:
             if (idx < std::size(kFpsCaps)) s.fps_cap = kFpsCaps[idx];
@@ -434,10 +474,125 @@ void DrawNativeFps(PPCContext& __restrict ctx) {
     const int fps = std::max(0, g_fps_rounded.load(std::memory_order_relaxed));
     char buf[32];
     if (std::snprintf(buf, sizeof(buf), "FPS %d", fps) <= 0) return;
-    DrawNativeText(ctx, kFpsTextX, kFpsTextY, kFpsTextScale, kFpsTextColor, g_fps_str_va, 32u, buf);
+    DrawNativeText(ctx, kFpsTextX, kFpsTextY, kFpsTextScale, kFpsTextColor, g_fps_str_va, 32u, buf, 2u);
+}
+
+struct SceneDofSlot {
+    uint32_t vtable_va;
+    uint32_t orig_fn;
+};
+constexpr size_t kMaxSceneDofSlots = 32;
+SceneDofSlot g_scene_dof_slots[kMaxSceneDofSlots]{};
+std::atomic<size_t> g_scene_dof_count{0};
+uint32_t g_scene_dof_thunk = 0;
+
+void OnSceneDofCheck(PPCContext& __restrict ctx, uint8_t* base) {
+    if (uint32_t(ctx.lr) == kDofCheckReturnLr) {
+        ctx.r[3] = 1;
+        return;
+    }
+    const uint32_t obj = uint32_t(ctx.r[3]);
+    const uint32_t vt = obj ? R32(obj) : 0u;
+    const size_t n = g_scene_dof_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; i++) {
+        if (g_scene_dof_slots[i].vtable_va == vt) {
+            ppc_icall(ctx, base, g_scene_dof_slots[i].orig_fn);
+            return;
+        }
+    }
+    ctx.r[3] = 0;
+}
+
+void EnsureSceneDofHook() {
+    if (!g_scene_dof_thunk) return;
+    const uint32_t scene = R32(kActiveScenePtrVa);
+    if (!scene || !mem::IsCommitted(scene)) return;
+    const uint32_t vt = R32(scene);
+    if (vt < kRdataStartVa || vt + kSceneDofSlotOffset + 4u > kRdataEndVa || (vt & 3u) != 0u) return;
+    const uint32_t slot_va = vt + kSceneDofSlotOffset;
+    const uint32_t cur = R32(slot_va);
+    if (cur == g_scene_dof_thunk) return;
+    if (!dispatch::InCode(cur)) return;
+    static std::mutex lock;
+    std::lock_guard guard(lock);
+    if (R32(slot_va) == g_scene_dof_thunk) return;
+    const size_t n = g_scene_dof_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; i++) {
+        if (g_scene_dof_slots[i].vtable_va == vt) {
+            W32(slot_va, g_scene_dof_thunk);
+            return;
+        }
+    }
+    if (n >= kMaxSceneDofSlots) return;
+    g_scene_dof_slots[n] = {vt, cur};
+    g_scene_dof_count.store(n + 1, std::memory_order_release);
+    W32(slot_va, g_scene_dof_thunk);
+    LOGR("t6: hooked scene vtable %08X+%u (orig %08X) to disable Depth of Field", vt, kSceneDofSlotOffset, cur);
+}
+
+uint32_t g_edge_aa_slot_va = 0;
+
+uint32_t FindEdgeBlurAaSlot() {
+    if (g_edge_aa_slot_va && mem::IsCommitted(g_edge_aa_slot_va) &&
+        R32(g_edge_aa_slot_va) == kEdgeBlurAaShaderId) {
+        return g_edge_aa_slot_va;
+    }
+    g_edge_aa_slot_va = 0;
+    const uint32_t gm = R32(kGameMgrHandleVa + 16u);
+    if (!gm || !mem::IsCommitted(gm + 892u)) return 0;
+    if (R32(gm + 12u) != R32(kGameMgrHandleVa + 20u)) return 0;
+    const uint32_t mgr = R32(gm + 888u);
+    if (!mgr || !mem::IsCommitted(mgr + 536u)) return 0;
+    for (uint32_t i = 0; i < 2u; i++) {
+        const uint32_t entry = R32(mgr + 488u + i * 24u);
+        if (!entry || !mem::IsCommitted(entry + 100u)) continue;
+        if (R32(entry + 12u) != R32(mgr + 492u + i * 24u)) continue;
+        const uint32_t vec = R32(entry + 96u);
+        const uint32_t count = R32(entry + 88u);
+        if (!vec || !count || count > 4096u || !mem::IsCommitted(vec + 8u)) continue;
+        const uint32_t arr = R32(vec + 4u);
+        if (!arr || !mem::IsCommitted(arr)) continue;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint32_t slot = arr + k * 4u;
+            if (R32(slot) == kEdgeBlurAaShaderId) {
+                g_edge_aa_slot_va = slot;
+                LOGR("t6: located Edge Blur AA shader 0x%08X at slot %08X", kEdgeBlurAaShaderId, slot);
+                return slot;
+            }
+        }
+    }
+    return 0;
+}
+
+PPCFunc* g_orig_init_rt = nullptr;
+
+void OnInitRenderTargets(PPCContext& __restrict ctx, uint8_t* base) {
+    const uint32_t app_va = uint32_t(ctx.r[3]);
+    if (app_va && mem::IsCommitted(app_va + 184u) &&
+        R32(app_va + 176u) == 1024u && R32(app_va + 180u) == 576u) {
+        W32(app_va + 176u, 1280u);
+        W32(app_va + 180u, 720u);
+        LOGR("t6: upgraded internal render target from 1024x576 to native 1280x720");
+    }
+    if (g_orig_init_rt) g_orig_init_rt(ctx, base);
+}
+
+void OnPostProcessPass(PPCContext& __restrict ctx, uint8_t* base) {
+    EnsureSceneDofHook();
+    const uint32_t masked_slot = FindEdgeBlurAaSlot();
+    if (masked_slot) W32(masked_slot, kEdgeBlurAaDisabledId);
+    const uint32_t saved_ssaa = mem::IsCommitted(kHighResColorTargetVa + 4u) ? R32(kHighResColorTargetVa) : 0xFFFFFFFFu;
+    if (saved_ssaa != 0xFFFFFFFFu) W32(kHighResColorTargetVa, 0xFFFFFFFFu);
+    ppc_icall(ctx, base, kOrigPostProcessFn);
+    if (saved_ssaa != 0xFFFFFFFFu) W32(kHighResColorTargetVa, saved_ssaa);
+    if (masked_slot) W32(masked_slot, kEdgeBlurAaShaderId);
 }
 
 void OnFontDraw(PPCContext& __restrict ctx, uint8_t* base) {
+    if (g_image_verified) {
+        W32(kMotionBlurModeVa, *t6::menu::MotionBlurFlag() ? 0u : 1u);
+        EnsureSceneDofHook();
+    }
     const uint32_t node_va = uint32_t(ctx.r[3]);
     if (node_va && R32(node_va + 84u) == 1u) {
         if (uint32_t sfx = g_pending_sfx.exchange(0u, std::memory_order_acq_rel)) {
@@ -539,6 +694,7 @@ void OnRestoreDefaults(PPCContext& __restrict ctx, uint8_t* /*base*/) {
         g_display_dirty = false;
         t6::menu::RestoreDefaults();
         if (g_expanded && g_nodes_va) {
+            RefreshHdrChoices();
             for (size_t i = 0; i < kSelCount; i++) {
                 uint32_t idx = SettingsToIndex(SelectorKind(i));
                 W32(NodeVa(g_nodes_va, g_sel_node_id[i]) + 0x50, idx);
@@ -635,6 +791,7 @@ void BuildExpandedMenu() {
         specs.push_back({kSelRenderScale, "RENDER SCALE", 0, std::move(scales)});
     }
     specs.push_back({kSelVsync, "VERTICAL SYNC", 0, {"OFF", "ON"}});
+    specs.push_back({kSelHdrOutput, "HDR OUTPUT", 0, {"OFF", "ON"}});
     {
         std::vector<std::string> caps(std::begin(kFpsCapLabels), std::end(kFpsCapLabels));
         specs.push_back({kSelMaxFps, "MAX FRAME RATE", 0, std::move(caps)});
@@ -886,7 +1043,13 @@ void BuildExpandedMenu() {
                      cnext,
                      1u, 1u, 1u,
                      5u);
-            const uint32_t choice_va = AllocGuestString(sp.choices[c].c_str());
+            uint32_t choice_va = 0;
+            if (sp.kind == kSelHdrOutput && c < 2u) {
+                choice_va = AllocGuestBuffer(24u);
+                g_hdr_choice_va[c] = choice_va;
+            } else {
+                choice_va = AllocGuestString(sp.choices[c].c_str());
+            }
             WriteStringRow(new_strings_va, cid, choice_va, str_neg1, cap_va, str_warn_excel, str_neg1);
         }
     };
@@ -896,6 +1059,7 @@ void BuildExpandedMenu() {
         const uint32_t next_sib = (i + 1 < specs.size()) ? sel_ids[i + 1] : kNodeDefault;
         emit_selector(specs[i], sel_ids[i], kNodeRecomp, prev_id, next_sib);
     }
+    RefreshHdrChoices(true);
 
     const uint32_t n_game = NodeVa(new_nodes_va, kNodeGameOption);
     const uint32_t n_demo = NodeVa(new_nodes_va, kNodeDemoSkip);
@@ -966,6 +1130,7 @@ void PatchRecompMenu() {
     }
 
     g_image_verified = true;
+    W32(kMotionBlurModeVa, *t6::menu::MotionBlurFlag() ? 0u : 1u);
 
     if (R32(kFontDrawVtableSlotVa) == kOrigFontDrawFn &&
         std::strcmp(reinterpret_cast<const char*>(kernel::g_base + kFmtFontSetupVa), "%F%A%C%S%o") == 0 &&
@@ -988,6 +1153,21 @@ void PatchRecompMenu() {
     } else {
         LOGR("t6: particle barrier vtable mismatch, skipping PulseEvent race fix");
     }
+
+    g_scene_dof_thunk = dispatch::HostThunk(&OnSceneDofCheck);
+    const uint32_t post_thunk = dispatch::HostThunk(&OnPostProcessPass);
+    uint32_t post_slots = 0;
+    for (uint32_t va = kRdataStartVa; va < kRdataEndVa; va += 4u) {
+        if (R32(va) == kOrigPostProcessFn) {
+            W32(va, post_thunk);
+            post_slots++;
+            LOGR("t6: hooked post-process vtable slot %08X (sub_%08X)", va, kOrigPostProcessFn);
+        }
+    }
+    if (post_slots == 0) {
+        LOGR("t6: post-process vtable slot not found in .rdata, using FontDraw fallback for DoF hook");
+    }
+    dispatch::Override(kInitRenderTargetsFn, &OnInitRenderTargets, &g_orig_init_rt);
 }
 
 void SetCurrentFps(double fps) {
@@ -998,12 +1178,42 @@ void SetCurrentFps(double fps) {
 void SyncNativeMenu() {
     if (!g_image_verified) return;
 
+    W32(kMotionBlurModeVa, *t6::menu::MotionBlurFlag() ? 0u : 1u);
+
     if (!g_expanded) {
         if (R32(kMenuMgrVa + 0x04) == kOrigNodesBase && R32(kMenuMgrVa + 0x08) == kOrigStringsBase) {
             BuildExpandedMenu();
         }
         return;
     }
+
+    {
+        const uint32_t mb_sel_va = NodeVa(g_nodes_va, kNodeMotionBlur) + 0x50;
+        const uint32_t want_mb = *t6::menu::MotionBlurFlag() ? 0u : 1u;
+        const bool sys_open = R8(NodeVa(g_nodes_va, kNodeSystem) + 0x58) == 1u;
+        if (sys_open) {
+            const uint32_t cur_mb = R32(mb_sel_va);
+            if (!g_mb_sys_open) {
+                W32(mb_sel_va, want_mb);
+                g_mb_node_last = want_mb;
+                g_mb_sys_open = true;
+            } else if (cur_mb != g_mb_node_last && cur_mb <= 1u) {
+                g_mb_node_last = cur_mb;
+                *t6::menu::MotionBlurFlag() = (cur_mb == 0u);
+                W32(kMotionBlurModeVa, cur_mb);
+                app::Save();
+            } else if (want_mb != g_mb_node_last) {
+                W32(mb_sel_va, want_mb);
+                g_mb_node_last = want_mb;
+            }
+        } else {
+            g_mb_sys_open = false;
+            if (R32(mb_sel_va) != want_mb) W32(mb_sel_va, want_mb);
+            g_mb_node_last = want_mb;
+        }
+    }
+
+    RefreshHdrChoices();
 
     for (size_t i = 0; i < kSelCount; i++) {
         const auto kind = SelectorKind(i);
@@ -1064,6 +1274,7 @@ bool OnNativeKeyDown(uintptr_t wp, intptr_t lp) {
         int act_idx = g_kb_capture_act.load(std::memory_order_relaxed);
         bool is_alt = g_kb_capture_alt.load(std::memory_order_relaxed);
         g_kb_capture.store(false, std::memory_order_release);
+        t6::keys::ClearState();
         g_kb_capture_done_ms.store(GetTickCount64(), std::memory_order_relaxed);
         g_kb_wait_release.store(true, std::memory_order_relaxed);
         if (act_idx >= 0 && act_idx < int(t6::keys::kActionCount)) {

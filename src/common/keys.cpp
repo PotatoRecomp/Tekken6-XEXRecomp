@@ -23,35 +23,36 @@ namespace t6::keys {
 
 namespace {
 
-using namespace input;
-
 constexpr ActionInfo kActions[kActionCount] = {
-    {"up", "UP", kDpadUp, false, false, 'W', VK_UP},
-    {"down", "DOWN", kDpadDown, false, false, 'S', VK_DOWN},
-    {"left", "LEFT", kDpadLeft, false, false, 'A', VK_LEFT},
-    {"right", "RIGHT", kDpadRight, false, false, 'D', VK_RIGHT},
-    {"lp", "LP (X)", kX, false, false, 'U', 0},
-    {"rp", "RP (Y)", kY, false, false, 'I', 0},
-    {"lk", "LK (A)", kA, false, false, 'J', VK_SPACE},
-    {"rk", "RK (B)", kB, false, false, 'K', VK_ESCAPE},
-    {"lb", "LB", kLeftShoulder, false, false, 'Q', 0},
-    {"rb", "RB", kRightShoulder, false, false, 'E', 0},
+    {"up", "UP", input::kDpadUp, false, false, 'W', VK_UP},
+    {"down", "DOWN", input::kDpadDown, false, false, 'S', VK_DOWN},
+    {"left", "LEFT", input::kDpadLeft, false, false, 'A', VK_LEFT},
+    {"right", "RIGHT", input::kDpadRight, false, false, 'D', VK_RIGHT},
+    {"lp", "LP (X)", input::kX, false, false, 'U', 0},
+    {"rp", "RP (Y)", input::kY, false, false, 'I', 0},
+    {"lk", "LK (A)", input::kA, false, false, 'J', VK_SPACE},
+    {"rk", "RK (B)", input::kB, false, false, 'K', VK_ESCAPE},
+    {"lb", "LB", input::kLeftShoulder, false, false, 'Q', 0},
+    {"rb", "RB", input::kRightShoulder, false, false, 'E', 0},
     {"lt", "LT", 0, true, false, 'Z', 0},
     {"rt", "RT", 0, false, true, 'C', 0},
-    {"lp_rp", "LP+RP", uint16_t(kX | kY), false, false, 0, 0},
-    {"lk_rk", "LK+RK", uint16_t(kA | kB), false, false, 0, 0},
-    {"lp_lk", "LP+LK", uint16_t(kX | kA), false, false, 0, 0},
-    {"rp_rk", "RP+RK", uint16_t(kY | kB), false, false, 0, 0},
-    {"lp_rk", "LP+RK", uint16_t(kX | kB), false, false, 0, 0},
-    {"rp_lk", "RP+LK", uint16_t(kY | kA), false, false, 0, 0},
-    {"lp_rp_lk", "LP+RP+LK", uint16_t(kX | kY | kA), false, false, 0, 0},
-    {"lp_rp_rk", "LP+RP+RK", uint16_t(kX | kY | kB), false, false, 0, 0},
-    {"lp_lk_rk", "LP+LK+RK", uint16_t(kX | kA | kB), false, false, 0, 0},
-    {"rp_lk_rk", "RP+LK+RK", uint16_t(kY | kA | kB), false, false, 0, 0},
-    {"all4", "LP+RP+LK+RK", uint16_t(kX | kY | kA | kB), false, false, 0, 0},
-    {"start", "START", kStart, false, false, VK_RETURN, 0},
-    {"back", "BACK", kBack, false, false, VK_BACK, 0},
+    {"lp_rp", "LP+RP", uint16_t(input::kX | input::kY), false, false, 0, 0},
+    {"lk_rk", "LK+RK", uint16_t(input::kA | input::kB), false, false, 0, 0},
+    {"lp_lk", "LP+LK", uint16_t(input::kX | input::kA), false, false, 0, 0},
+    {"rp_rk", "RP+RK", uint16_t(input::kY | input::kB), false, false, 0, 0},
+    {"lp_rk", "LP+RK", uint16_t(input::kX | input::kB), false, false, 0, 0},
+    {"rp_lk", "RP+LK", uint16_t(input::kY | input::kA), false, false, 0, 0},
+    {"lp_rp_lk", "LP+RP+LK", uint16_t(input::kX | input::kY | input::kA), false, false, 0, 0},
+    {"lp_rp_rk", "LP+RP+RK", uint16_t(input::kX | input::kY | input::kB), false, false, 0, 0},
+    {"lp_lk_rk", "LP+LK+RK", uint16_t(input::kX | input::kA | input::kB), false, false, 0, 0},
+    {"rp_lk_rk", "RP+LK+RK", uint16_t(input::kY | input::kA | input::kB), false, false, 0, 0},
+    {"all4", "LP+RP+LK+RK", uint16_t(input::kX | input::kY | input::kA | input::kB), false, false, 0, 0},
+    {"start", "START", input::kStart, false, false, VK_RETURN, 0},
+    {"back", "BACK", input::kBack, false, false, VK_BACK, 0},
 };
+
+static_assert(kActions[kStart].buttons == input::kStart);
+static_assert(kActions[kBack].buttons == input::kBack);
 
 struct NamedVk {
     int vk;
@@ -96,7 +97,35 @@ BindingState& State() {
     return s;
 }
 
-bool Held(int vk) { return vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+std::array<std::atomic<bool>, 256> g_down{};
+std::array<std::atomic<bool>, 256> g_latched{};
+
+bool SingleVkActive(int vk, const std::array<bool, 256>& latched) {
+    if (vk <= 0 || vk >= 256) return false;
+    if (latched[size_t(vk)]) return true;
+    if (!g_down[size_t(vk)].load(std::memory_order_relaxed)) return false;
+    if ((GetAsyncKeyState(vk) & 0x8000) == 0) {
+        g_down[size_t(vk)].store(false, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+bool Held(int vk, const std::array<bool, 256>& latched) {
+    if (vk == VK_SHIFT) {
+        return SingleVkActive(VK_SHIFT, latched) || SingleVkActive(VK_LSHIFT, latched) ||
+               SingleVkActive(VK_RSHIFT, latched);
+    }
+    if (vk == VK_CONTROL) {
+        return SingleVkActive(VK_CONTROL, latched) || SingleVkActive(VK_LCONTROL, latched) ||
+               SingleVkActive(VK_RCONTROL, latched);
+    }
+    if (vk == VK_MENU) {
+        return SingleVkActive(VK_MENU, latched) || SingleVkActive(VK_LMENU, latched) ||
+               SingleVkActive(VK_RMENU, latched);
+    }
+    return SingleVkActive(vk, latched);
+}
 
 bool ICaseEq(const char* a, const char* b) {
     while (*a && *b) {
@@ -209,26 +238,60 @@ void Save(void* toml_table) {
     root.insert_or_assign("keyboard", std::move(kb));
 }
 
+void OnKeyEvent(bool down, uintptr_t wp, intptr_t lp) {
+    int vk = ResolveMessageVk(wp, lp);
+    if (vk <= 0 || vk >= 256) return;
+    if (down) {
+        g_down[size_t(vk)].store(true, std::memory_order_relaxed);
+        if ((lp & (intptr_t(1) << 30)) == 0) {
+            g_latched[size_t(vk)].store(true, std::memory_order_release);
+        }
+    } else {
+        g_down[size_t(vk)].store(false, std::memory_order_relaxed);
+    }
+}
+
+void ClearState() {
+    for (size_t i = 0; i < 256; i++) {
+        g_down[i].store(false, std::memory_order_relaxed);
+        g_latched[i].store(false, std::memory_order_relaxed);
+    }
+}
+
 void Merge(input::Pad& pad) {
-    if (GetForegroundWindow() != static_cast<HWND>(app::Window())) return;
+    if (GetForegroundWindow() != static_cast<HWND>(app::Window())) {
+        ClearState();
+        return;
+    }
+    std::array<bool, 256> latched{};
+    for (size_t i = 0; i < 256; i++) {
+        latched[i] = g_latched[i].exchange(false, std::memory_order_acq_rel);
+    }
     const BindingState& s = State();
     uint16_t held = 0;
     for (size_t i = 0; i < kActionCount; i++) {
-        if (Held(s.primary[i]) || Held(s.alt[i])) {
+        if (Held(s.primary[i], latched) || Held(s.alt[i], latched)) {
             held |= kActions[i].buttons;
             if (kActions[i].left_trigger) pad.left_trigger = 255;
             if (kActions[i].right_trigger) pad.right_trigger = 255;
         }
+    }
+    // Neutral SOCD
+    if ((held & (input::kDpadLeft | input::kDpadRight)) == (input::kDpadLeft | input::kDpadRight)) {
+        held &= ~uint16_t(input::kDpadLeft | input::kDpadRight);
+    }
+    if ((held & (input::kDpadUp | input::kDpadDown)) == (input::kDpadUp | input::kDpadDown)) {
+        held &= ~uint16_t(input::kDpadUp | input::kDpadDown);
     }
     pad.buttons |= held;
     constexpr int16_t kFull = 32767;
     auto lean = [](int16_t& axis, int16_t v) {
         if (std::abs(int(v)) > std::abs(int(axis))) axis = v;
     };
-    if (held & kDpadLeft) lean(pad.lx, -kFull);
-    if (held & kDpadRight) lean(pad.lx, kFull);
-    if (held & kDpadUp) lean(pad.ly, kFull);
-    if (held & kDpadDown) lean(pad.ly, -kFull);
+    if (held & input::kDpadLeft) lean(pad.lx, -kFull);
+    if (held & input::kDpadRight) lean(pad.lx, kFull);
+    if (held & input::kDpadUp) lean(pad.ly, kFull);
+    if (held & input::kDpadDown) lean(pad.ly, -kFull);
 }
 
 }  // namespace t6::keys
